@@ -1,0 +1,266 @@
+use valk.mem
+
+// Thread-safe interruption, run-time DoS limits (`sqlite3_limit`), and single-thread progress
+// handler (`sqlite3_progress_handler`).
+
+// C-heap refcounted state shared between a Connection and any InterruptHandles it created.
+// A spinlock serializes `sqlite3_interrupt` against `sqlite3_close_v2` so another thread can
+// never call `sqlite3_interrupt` on a freed `sqlite3*`.
+struct InterruptState {
+    lock: uint
+    db: ?DB
+    refs: uint
+}
+
+fn interrupt_state_acquire(state: *InterruptState) {
+    while (atomic(state.lock | 1) & 1) != 0 {
+        $pause()
+    }
+}
+
+fn interrupt_state_release(state: *InterruptState) {
+    atomic_store(state.lock, 0)
+}
+
+fn interrupt_state_unref(state: *InterruptState) {
+    @unsafe
+    let prev = atomic(state.refs - 1)
+    if prev == 1 : mem.free(state)
+}
+
+/// A thread-safe handle for cancelling a running query on a `Connection` from another thread.
+///
+/// Created by `Connection.interrupt_handle()`. Unlike calling `Connection.interrupt()` directly
+/// across threads, an `InterruptHandle` is synchronized with `Connection.close()` so calling
+/// `interrupt()` concurrently with or after `close()` is always memory-safe.
+///
+/// ```valk
+/// let handle: atomic sqlite.InterruptHandle = db.interrupt_handle()
+/// // On another thread:
+/// handle.interrupt()
+/// ```
++ class InterruptHandle $atomic {
+    state: *InterruptState
+
+    // Non-copyable handle; sharing returns the same ref-counted instance
+    fn clone() SELF @threadsafe {
+        return this
+    }
+
+    /// Interrupts any query currently running on the connection. Safe to call from any thread;
+    /// does nothing if the connection is already closed.
+    + fn interrupt() @threadsafe {
+        @unsafe
+        let state = this.state
+        interrupt_state_acquire(state)
+        let db = state.db
+        if isset(db) : sqlite3_interrupt(db)
+        interrupt_state_release(state)
+    }
+
+    /// Returns whether the underlying connection has been closed.
+    + fn is_closed() bool @threadsafe {
+        let state = this.state
+        interrupt_state_acquire(state)
+        let closed = !isset(state.db)
+        interrupt_state_release(state)
+        return closed
+    }
+
+    fn gc_free() @threadsafe {
+        interrupt_state_unref(this.state)
+    }
+}
+
+/// Run-time limits enforced by SQLite on a connection (`sqlite3_limit`), useful for defending
+/// against resource exhaustion on complex or untrusted queries.
++ enum Limit {
+    /// Maximum length of any string or BLOB, in bytes.
+    length
+    /// Maximum length of an SQL statement, in bytes.
+    sql_length
+    /// Maximum number of columns in a table, index, view, result set or `ORDER BY`/`GROUP BY`.
+    column
+    /// Maximum depth of an expression parse tree.
+    expr_depth
+    /// Maximum number of terms in a compound `SELECT` (`UNION`, `INTERSECT`, `EXCEPT`).
+    compound_select
+    /// Maximum number of instructions in a virtual machine program.
+    vdbe_op
+    /// Maximum number of arguments to a SQL function.
+    function_arg
+    /// Maximum number of attached databases.
+    attached
+    /// Maximum length of the pattern argument to `LIKE` or `GLOB`.
+    like_pattern_length
+    /// Maximum index of a host parameter (`?NNN`) in an SQL statement.
+    variable_number
+    /// Maximum depth of recursion for triggers.
+    trigger_depth
+    /// Maximum number of auxiliary worker threads a single prepared statement may start.
+    worker_threads
+}
+
+global progress_handlers: HashMap[uint, ProgressHandler] (.{})
+global next_progress_handler_id: uint (1)
+
+// Deferred cleanup queue for callbacks released inside `Connection.gc_free()` (during GC sweep,
+// where touching GC-managed HashMaps is forbidden).
+value CLEANUP_FUNC (1)
+value CLEANUP_AGG (2)
+value CLEANUP_COLL (3)
+value CLEANUP_BYTE_COLL (4)
+value CLEANUP_WAL (5)
+value CLEANUP_PROGRESS (6)
+
+struct PendingCleanup {
+    kind: u8
+    id: uint
+    next: ?*PendingCleanup
+}
+
+global in_gc_free: bool (false)
+global pending_cleanups: ?*PendingCleanup (null)
+
+fn queue_cleanup(kind: u8, id: uint) {
+    if id == 0 : return
+    let node = mem.new[PendingCleanup](.{
+        kind: kind
+        id: id
+        next: pending_cleanups
+    })
+    pending_cleanups = node
+}
+
+fn drain_pending_cleanups() {
+    @unsafe
+    let node = pending_cleanups
+    if !isset(node) : return
+    pending_cleanups = null
+    while isset(node) {
+        let next = node.next
+        let kind = node.kind
+        let id = node.id
+        mem.free(node)
+        if kind == CLEANUP_FUNC : registered.remove(id)
+        else if kind == CLEANUP_AGG : registered_aggregates.remove(id)
+        else if kind == CLEANUP_COLL : registered_collations.remove(id)
+        else if kind == CLEANUP_BYTE_COLL : registered_byte_collations.remove(id)
+        else if kind == CLEANUP_WAL : wal_hooks.remove(id)
+        else if kind == CLEANUP_PROGRESS : progress_handlers.remove(id)
+        node = next
+    }
+}
+
+class ProgressHandler {
+    handler: fn()(bool)
+}
+
+extend Connection {
+    interrupt_state: ?*InterruptState (null)
+    progress_handler_id: uint (0)
+
+    /// Returns a thread-safe `InterruptHandle` that can cancel a running query on this
+    /// connection from another thread.
+    + fn interrupt_handle() InterruptHandle {
+        let existing = this.interrupt_state
+        if isset(existing) {
+            atomic(existing.refs + 1)
+            return InterruptHandle { state: existing }
+        }
+        if this.closed {
+            let dead = mem.new[InterruptState](.{ lock: 0, db: null, refs: 1 })
+            return InterruptHandle { state: dead }
+        }
+        let state = mem.new[InterruptState](.{ lock: 0, db: this.db, refs: 2 })
+        this.interrupt_state = state
+        return InterruptHandle { state: state }
+    }
+
+    fn detach_interrupt_handle() {
+        let state = this.interrupt_state ?! return
+        this.interrupt_state = null
+        interrupt_state_acquire(state)
+        state.db = null
+        interrupt_state_release(state)
+        interrupt_state_unref(state)
+    }
+
+    /// Returns the current value of the SQLite run-time `limit` on this connection.
+    + fn get_limit(limit: Limit) int !Error {
+        @unsafe
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        return sqlite3_limit(this.db, limit_id(limit), -1).to(int)
+    }
+
+    /// Sets the SQLite run-time `limit` on this connection to `value` and returns its previous
+    /// value.
+    ///
+    /// ```valk
+    /// db.set_limit(sqlite.Limit.sql_length, 65536) ! panic("%{E.message}")
+    /// db.set_limit(sqlite.Limit.expr_depth, 100) ! panic("%{E.message}")
+    /// ```
+    + fn set_limit(limit: Limit, value: uint) int !Error {
+        @unsafe
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        return sqlite3_limit(this.db, limit_id(limit), clamp_i32(value)).to(int)
+    }
+
+    /// Registers a progress callback invoked roughly every `steps` SQLite virtual machine
+    /// instructions while a statement runs.
+    ///
+    /// Returning `true` from `handler` aborts the running query with `Error.interrupted`.
+    /// Passing `steps == 0` or `handler == null` removes any active progress handler.
+    ///
+    /// ```valk
+    /// let deadline = time.mono_ms() + 100
+    /// db.progress_handler(1000, fn() bool {
+    ///     return time.mono_ms() >= deadline
+    /// }) ! panic("%{E.message}")
+    /// ```
+    + fn progress_handler(steps: uint, handler: ?fn()(bool)) !Error {
+        @unsafe
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        if steps == 0 || !isset(handler) {
+            sqlite3_progress_handler(this.db, 0, null, null)
+            this.release_progress_handler()
+            return
+        }
+        let old = this.progress_handler_id
+        let id = next_progress_handler_id++
+        progress_handlers.set(id, ProgressHandler { handler: handler })
+        let trampoline: fnptr(?ptr)(i32) = call_progress_handler
+        sqlite3_progress_handler(this.db, clamp_i32(steps), trampoline.@cast(ptr), id.@cast(ptr))
+        this.progress_handler_id = id
+        if old > 0 : progress_handlers.remove(old)
+    }
+
+    fn release_progress_handler() {
+        @unsafe
+        if this.progress_handler_id == 0 : return
+        if !this.closed : sqlite3_progress_handler(this.db, 0, null, null)
+        progress_handlers.remove(this.progress_handler_id)
+        this.progress_handler_id = 0
+    }
+}
+
+fn call_progress_handler(app: ?ptr) i32 {
+    if !isset(app) : return 0
+    let entry = progress_handlers.get(app.@cast(uint)) ! return 0
+    return entry.handler() ? 1 : 0
+}
+
+fn limit_id(limit: Limit) i32 {
+    if limit == Limit.length : return SQLITE_LIMIT_LENGTH
+    if limit == Limit.sql_length : return SQLITE_LIMIT_SQL_LENGTH
+    if limit == Limit.column : return SQLITE_LIMIT_COLUMN
+    if limit == Limit.expr_depth : return SQLITE_LIMIT_EXPR_DEPTH
+    if limit == Limit.compound_select : return SQLITE_LIMIT_COMPOUND_SELECT
+    if limit == Limit.vdbe_op : return SQLITE_LIMIT_VDBE_OP
+    if limit == Limit.function_arg : return SQLITE_LIMIT_FUNCTION_ARG
+    if limit == Limit.attached : return SQLITE_LIMIT_ATTACHED
+    if limit == Limit.like_pattern_length : return SQLITE_LIMIT_LIKE_PATTERN_LENGTH
+    if limit == Limit.variable_number : return SQLITE_LIMIT_VARIABLE_NUMBER
+    if limit == Limit.trigger_depth : return SQLITE_LIMIT_TRIGGER_DEPTH
+    return SQLITE_LIMIT_WORKER_THREADS
+}

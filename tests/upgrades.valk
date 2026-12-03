@@ -1,0 +1,622 @@
+use sqlite
+use valk.fs
+use valk.gc
+use valk.thread
+use valk.time
+
+test "col_view large multi-column safety and col_bytes_into" {
+    let db = memory() ! { assert(false) return }
+    defer db.close()
+    db.exec("CREATE TABLE big (a TEXT, b BLOB, c TEXT, n INTEGER, f REAL, flag TEXT, empty TEXT)") ! { assert(false) return }
+
+    let s1 = ByteBuffer.new(600)
+    let i: uint = 0
+    while i++ < 600 : s1.write_byte('A')
+    let text_a = s1.to_string()
+
+    let b2 = ByteBuffer.new(5000)
+    i = 0
+    while i++ < 5000 : b2.write_byte((i % 251).to(u8))
+    let blob_b = b2.to_string()
+
+    let s3 = ByteBuffer.new(400)
+    i = 0
+    while i++ < 400 : s3.write_byte('Z')
+    let text_c = s3.to_string()
+
+    db.run("INSERT INTO big VALUES (:a, :b, :c, :n, :f, :flag, NULL)", .{
+        "a" => text_a
+        "b" => sqlite.Value.of_blob(blob_b)
+        "c" => text_c
+        "n" => -987654321
+        "f" => 3.14159
+        "flag" => "TRUE"
+    }) ! { println(E.message) assert(false) return }
+
+    db.query("SELECT a, b, c, n, f, flag, empty FROM big") ! { assert(false) return }
+    assert(db.col_decltype(0) == "TEXT")
+    assert(db.col_decltype(1) == "BLOB")
+    assert(db.col_decltype(3) == "INTEGER")
+    assert(db.col_decltype(4) == "REAL")
+    assert(db.col_decltype(99) == "")
+
+    assert(db.next_row() ! { assert(false) return })
+    // Take multiple large views simultaneously alongside bool & numeric views
+    let va = db.col_view(0)
+    let vb = db.col_view(1)
+    let vc = db.col_view(2)
+    let vn = db.col_view(3)
+    let vf = db.col_view(4)
+    assert(db.col_bool(5))
+    assert((db.col_bool_or_null(5) ?? false) == true)
+    assert(!isset(db.col_bool_or_null(6)))
+    assert(db.col_uint(3) == 0) // negative clamps to 0
+    assert((db.col_uint_or_null(3) ?? 99) == 0)
+    assert(!isset(db.col_uint_or_null(6)))
+
+    // Earlier views must still match intact
+    assert(va.length == 600 && va.equals(text_a))
+    assert(vb.length == 5000 && vb[0] == 1 && vb[4999] == (5000 % 251).to(u8))
+    assert(vc.length == 400 && vc.equals(text_c))
+    assert(vn.equals("-987654321"))
+    assert(vf.equals("3.14159"))
+
+    // Buffer-reusing col_bytes_into
+    let out = ByteBuffer.new(64)
+    assert(db.col_bytes_into(0, out) == 600)
+    assert(out.to_string() == text_a)
+    out.clear()
+    assert(db.col_bytes_into(3, out) == 10)
+    assert(out.to_string() == "-987654321")
+    out.clear()
+    assert(db.col_bytes_into(4, out) == 7)
+    assert(out.to_string() == "3.14159")
+    out.clear()
+    assert(db.col_bytes_into(6, out) == 0)
+    assert(out.length == 0)
+
+    db.finish()
+
+    // Many numeric col_view calls forcing col_buffer growth (>256 bytes) keep earlier views valid
+    db.query("SELECT 1000000000001, 1000000000002, 1000000000003, 1000000000004, 1000000000005, 1000000000006, 1000000000007, 1000000000008, 1000000000009, 1000000000010, 1000000000011, 1000000000012, 1000000000013, 1000000000014, 1000000000015, 1000000000016, 1000000000017, 1000000000018, 1000000000019, 1000000000020, 1000000000021, 1000000000022") ! { assert(false) return }
+    assert(db.next_row() ! { assert(false) return })
+    let v0 = db.col_view(0)
+    let k: uint = 1
+    while k < 22 {
+        let vk = db.col_view(k)
+        assert(vk.length == 13)
+        k++
+    }
+    assert(v0.equals("1000000000001"))
+    db.finish()
+}
+
+test "Value byte-slice, nullable converters, and case-insensitive bools" {
+    let raw = ByteBuffer.new(4)
+    raw.write_byte(0)
+    raw.write_byte(42)
+    raw.write_byte(255)
+    let v = sqlite.Value.of_blob_bytes(raw.view())
+    assert(v.is_blob())
+    let bytes = v.as_bytes()
+    assert(bytes.length == 3 && bytes[0] == 0 && bytes[1] == 42 && bytes[2] == 255)
+
+    let n = sqlite.Value.null()
+    assert(!isset(n.to_int_or_null()))
+    assert(!isset(n.to_uint_or_null()))
+    assert(!isset(n.to_float_or_null()))
+    assert(!isset(n.to_bool_or_null()))
+    assert(n.as_bytes().length == 0)
+
+    let num = sqlite.Value.of_int(-5)
+    assert((num.to_int_or_null() ?? 0) == -5)
+    assert((num.to_uint_or_null() ?? 99) == 0)
+    assert((num.to_float_or_null() ?? 0) == -5)
+    assert((num.to_bool_or_null() ?? false) == true)
+
+    assert(sqlite.Value.of("TRUE").to_bool())
+    assert(sqlite.Value.of("True").to_bool())
+    assert(sqlite.Value.of("YES").to_bool())
+    assert(sqlite.Value.of("On").to_bool())
+    assert(sqlite.Value.of("T").to_bool())
+    assert(!sqlite.Value.of("FALSE").to_bool())
+    assert(!sqlite.Value.of("no").to_bool())
+}
+
+test "Multi-row draining in exec, run, Statement.run, and valk-sql exec" {
+    let db = memory() ! { assert(false) return }
+    defer db.close()
+    db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER)") ! { assert(false) return }
+
+    // exec() drains multi-row INSERT ... RETURNING
+    db.exec("INSERT INTO items (val) VALUES (1), (2), (3) RETURNING id") ! { println(E.message) assert(false) return }
+    assert(db.affected_rows == 3)
+    assert((db.value("SELECT count(*) FROM items") ! { assert(false) return }).to_int() == 3)
+
+    // run() drains multi-row INSERT ... RETURNING and returns affected count
+    let inserted = db.run("INSERT INTO items (val) VALUES (10), (20), (30), (40) RETURNING id") ! { println(E.message) assert(false) return }
+    assert(inserted == 4)
+    assert((db.value("SELECT count(*) FROM items") ! { assert(false) return }).to_int() == 7)
+
+    // Statement.run() drains multi-row DELETE ... RETURNING
+    let del = db.prepare("DELETE FROM items WHERE val >= ? RETURNING id") ! { assert(false) return }
+    defer del.close()
+    del.bind(1, 10)
+    let deleted = del.run() ! { println(E.message) assert(false) return }
+    assert(deleted == 4)
+    assert((db.value("SELECT count(*) FROM items") ! { assert(false) return }).to_int() == 3)
+
+    // Side-effecting UDF runs on every row in exec()
+    let calls = Array[uint]{}
+    db.create_function("bump", 1, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
+        calls.append(1)
+        return args.get(0) !? sqlite.Value.null()
+    }) ! { assert(false) return }
+    db.exec("SELECT bump(val) FROM items") ! { assert(false) return }
+    assert(calls.length == 3)
+
+    // Error on row 2+ during run() is propagated
+    db.create_function("fail_on_two", 1, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
+        if (args.get(0) !? sqlite.Value.null()).to_int() == 2 : throw .error("boom on 2", 0, "")
+        return sqlite.Value.of_int(1)
+    }) ! { assert(false) return }
+    let failed = false
+    db.run("SELECT fail_on_two(val) FROM items ORDER BY id") ! {
+        failed = E.message.contains("boom on 2")
+    }
+    assert(failed)
+
+    // valk-sql Driver.exec() drains multi-row RETURNING
+    let sdb = sqlite.database(db)
+    let sql_changed = sdb.exec("INSERT INTO items (val) VALUES (100), (200) RETURNING id") ! { println(E.message) assert(false) return }
+    assert(sql_changed == 2)
+    assert((sdb.value("SELECT count(*) FROM items") ! { assert(false) return }).to_int() == 5)
+}
+
+test "Statement cache disabled (0), clear_statement_cache, and unclosed resources" {
+    let path = temp_path("cache-zero")
+    let db = sqlite.open(path, .{ busy_timeout_ms: 50, wal_autocheckpoint: 0 }) ! { assert(false) return }
+    db.statement_cache_size = 0
+    db.exec("CREATE TABLE t (n INTEGER)") ! { assert(false) return }
+
+    let before = db.statements_prepared
+    let i: uint = 0
+    while i++ < 25 {
+        db.run("INSERT INTO t VALUES (:n)", .{ "n" => i }) ! { assert(false) return }
+    }
+    assert(db.statements_prepared == before + 25)
+    assert((db.value("SELECT count(*) FROM t") ! { assert(false) return }).to_int() == 25)
+
+    // Uncached query stopped early releases its read lock immediately
+    db.query("SELECT n FROM t ORDER BY n") ! { assert(false) return }
+    assert(db.next_row() ! { assert(false) return })
+    assert(reader_holds_wal(path))
+    db.finish()
+    assert(!reader_holds_wal(path))
+
+    // Re-enable cache and test clear_statement_cache even during active query
+    db.statement_cache_size = 16
+    db.value("SELECT count(*) FROM t") ! { assert(false) return }
+    let prep_before = db.statements_prepared
+    db.value("SELECT count(*) FROM t") ! { assert(false) return }
+    assert(db.statements_prepared == prep_before) // cache hit
+
+    db.query("SELECT n FROM t ORDER BY n") ! { assert(false) return }
+    assert(db.next_row() ! { assert(false) return })
+    db.clear_statement_cache()
+    // Active query can still finish cleanly
+    assert(db.next_row() ! { assert(false) return })
+    db.finish()
+    assert(!reader_holds_wal(path))
+    db.value("SELECT count(*) FROM t") ! { assert(false) return }
+    assert(db.statements_prepared > prep_before) // re-prepared after clear
+
+    // Write a new WAL frame so a truncating checkpoint actually has frames to wait on
+    db.run("INSERT INTO t VALUES (26)") ! { assert(false) return }
+    // User-prepared statement held open when db.close() runs is finalized immediately (no zombie lock)
+    let leaked_stmt = db.prepare("SELECT n FROM t ORDER BY n") ! { assert(false) return }
+    leaked_stmt.query() ! { assert(false) return }
+    assert(db.next_row() ! { assert(false) return })
+    assert(reader_holds_wal(path))
+    db.close()
+    assert(!reader_holds_wal(path))
+    // Binding on a statement whose connection closed must not crash
+    leaked_stmt.bind(1, 42)
+    let was_closed = false
+    leaked_stmt.query() ! { was_closed = E is .closed }
+    assert(was_closed)
+
+    // Dropped unclosed Connection with callbacks is cleaned up safely by gc_free()
+    let drop_fn = fn() {
+        let tmp = sqlite.open(path) ! return
+        tmp.create_function("f_gc", 0, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
+            return sqlite.Value.of_int(1)
+        }) _
+        tmp.wal_hook(fn(pages: uint) {}) _
+        tmp.progress_handler(1000, fn() bool { return false }) _
+        let _ = tmp.interrupt_handle()
+    }
+    drop_fn()
+    gc.collect()
+    gc.collect()
+
+    remove_database(path)
+}
+
+test "Pragmas, read_only DELETE mode, synchronous option, URI mode=memory, trailing SQL" {
+    // Read-only open on a DELETE-mode database (previously errored trying to set WAL)
+    let path = temp_path("ro-delete")
+    let writer = sqlite.open(path, .{ journal: sqlite.Journal.delete, synchronous: sqlite.Synchronous.normal }) ! { println(E.message) assert(false) return }
+    assert((writer.get_pragma("journal_mode") !? "").lower() == "delete")
+    assert((writer.get_pragma("synchronous") !? "") == "1") // NORMAL = 1
+    assert(writer.db_filename().ends_with("ro-delete.db"))
+    writer.exec("CREATE TABLE t (n INTEGER)") ! { assert(false) return }
+    writer.run("INSERT INTO t VALUES (1)") ! { assert(false) return }
+    writer.run("INSERT INTO t VALUES (2)") ! { assert(false) return }
+    assert(writer.total_changes() == 2)
+    writer.close()
+
+    let ro = sqlite.open(path, .{ read_only: true }) ! { println(E.message) assert(false) return }
+    assert(ro.is_read_only())
+    assert((ro.value("SELECT count(*) FROM t") ! { assert(false) return }).to_int() == 2)
+    ro.close()
+    remove_database(path)
+
+    // Multi-row get_pragma (compile_options / integrity_check) must not leak WAL read lock
+    let wal_path = temp_path("pragma-lock")
+    let wdb = sqlite.open(wal_path, .{ busy_timeout_ms: 50, wal_autocheckpoint: 0 }) ! { assert(false) return }
+    wdb.exec("CREATE TABLE t (n INTEGER)") ! { assert(false) return }
+    wdb.run("INSERT INTO t VALUES (1)") ! { assert(false) return }
+    let opts = wdb.get_pragma("compile_options") ! { assert(false) return }
+    assert(opts.length > 0)
+    assert(!reader_holds_wal(wal_path))
+    assert((wdb.get_pragma("integrity_check") ! { assert(false) return }) == "ok")
+    assert(!reader_holds_wal(wal_path))
+
+    // Valid schema-qualified pragma and invalid/injected pragma rejection
+    wdb.set_pragma("main.cache_size", "-1000") ! { println(E.message) assert(false) return }
+    assert((wdb.get_pragma("main.cache_size") ! { assert(false) return }) == "-1000")
+
+    let bad_name = false
+    wdb.get_pragma("cache_size; DROP TABLE t") ! { bad_name = E is .syntax }
+    assert(bad_name)
+
+    let bad_val = false
+    wdb.set_pragma("cache_size", "-1000; DROP TABLE t") ! { bad_val = E is .syntax }
+    assert(bad_val)
+    // Table t must still exist!
+    assert((wdb.value("SELECT count(*) FROM t") ! { assert(false) return }).to_int() == 1)
+
+    // Clamping large uint timeouts/autocheckpoint (> i32.$max) does not wrap negative
+    wdb.set_busy_timeout(uint.$max) ! { assert(false) return }
+    wdb.set_wal_autocheckpoint(uint.$max) ! { assert(false) return }
+    wdb.close()
+    remove_database(wal_path)
+
+    // URI mode=memory detection & shared cache
+    let uri = "file:memdb_shared_test?mode=memory&cache=shared"
+    let m1 = sqlite.open(uri, .{ uri: true }) ! { println(E.message) assert(false) return }
+    defer m1.close()
+    assert(m1.in_memory)
+    m1.exec("CREATE TABLE shared (v TEXT)") ! { assert(false) return }
+    m1.run("INSERT INTO shared VALUES ('hi')") ! { assert(false) return }
+
+    let m2 = sqlite.open(uri, .{ uri: true }) ! { println(E.message) assert(false) return }
+    defer m2.close()
+    assert(m2.in_memory)
+    assert((m2.value("SELECT v FROM shared") ! { assert(false) return }).to_string() == "hi")
+
+    // Trailing semicolon and comments are allowed; trailing second statement is rejected
+    assert((m1.value("SELECT 1;") ! { assert(false) return }).to_int() == 1)
+    assert((m1.value("SELECT 2; -- comment\n /* block */") ! { assert(false) return }).to_int() == 2)
+    let multi_err = false
+    m1.query("SELECT 1; SELECT 2") ! { multi_err = E is .syntax }
+    assert(multi_err)
+    let prep_err = false
+    m1.prepare("SELECT 1; DROP TABLE shared") ! { prep_err = E is .syntax }
+    assert(prep_err)
+}
+
+test "Statement byte-slice binds, clear_binds, bind_named, and introspection" {
+    let db = memory() ! { assert(false) return }
+    defer db.close()
+    db.exec("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT, body BLOB)") ! { assert(false) return }
+
+    let ins = db.prepare("INSERT INTO docs (title, body) VALUES (:title, :body)") ! { assert(false) return }
+    defer ins.close()
+    assert(!ins.is_read_only())
+    assert(ins.parameter_count() == 2)
+    assert(ins.column_count() == 0)
+    assert((ins.bind_index("title") ! { assert(false) return }) == 1)
+    assert((ins.bind_index(":body") ! { assert(false) return }) == 2)
+
+    // Zero-copy byte-slice binds (non-empty and empty - empty must NOT become NULL!)
+    let title_buf = ByteBuffer.new(16)
+    title_buf.write("hello")
+    let body_buf = ByteBuffer.new(16)
+    body_buf.write_byte(0)
+    body_buf.write_byte(99)
+    body_buf.write_byte(0)
+    ins.bind_text_bytes(1, title_buf.view())
+    ins.bind_blob_bytes(2, body_buf.view())
+    assert(ins.expanded_sql().contains("'hello'"))
+    ins.run() ! { assert(false) return }
+
+    // Empty byte slices bind "" and X'', NOT NULL
+    let empty_buf = ByteBuffer.new(0)
+    ins.bind_text_bytes(1, empty_buf.view())
+    ins.bind_blob_bytes(2, empty_buf.view())
+    ins.run() ! { assert(false) return }
+
+    // clear_binds resets parameters back to NULL
+    ins.clear_binds()
+    ins.run() ! { assert(false) return }
+
+    // bind_named
+    ins.bind_named("title", "named_val") ! { assert(false) return }
+    ins.bind_named(":body", sqlite.Value.of_blob("xy")) ! { assert(false) return }
+    ins.run() ! { assert(false) return }
+
+    let missing_name = false
+    ins.bind_named("nope", 1) ! { missing_name = E is .syntax }
+    assert(missing_name)
+
+    let sel = db.prepare("SELECT id, title, body FROM docs ORDER BY id") ! { assert(false) return }
+    defer sel.close()
+    assert(sel.is_read_only())
+    assert(sel.column_count() == 3)
+    assert(sel.column_name(0) == "id")
+    assert(sel.column_name(1) == "title")
+    assert(sel.column_decltype(0) == "INTEGER")
+    assert(sel.column_decltype(2) == "BLOB")
+
+    sel.query() ! { assert(false) return }
+    assert(db.next_row() ! { assert(false) return })
+    assert(db.col_string(1) == "hello" && db.col_type(2) == sqlite.TYPE.blob && db.col_view(2).length == 3)
+    assert(db.next_row() ! { assert(false) return })
+    assert(!db.col_is_null(1) && db.col_type(1) == sqlite.TYPE.string && db.col_string(1) == "")
+    assert(!db.col_is_null(2) && db.col_type(2) == sqlite.TYPE.blob && db.col_view(2).length == 0)
+    assert(db.next_row() ! { assert(false) return })
+    assert(db.col_is_null(1) && db.col_is_null(2))
+    assert(db.next_row() ! { assert(false) return })
+    assert(db.col_string(1) == "named_val" && db.col_string(2) == "xy")
+    db.finish()
+}
+
+test "Transaction and savepoint closure helpers" {
+    let db = memory() ! { assert(false) return }
+    defer db.close()
+    db.exec("CREATE TABLE acc (id INTEGER PRIMARY KEY, bal INTEGER)") ! { assert(false) return }
+    db.run("INSERT INTO acc VALUES (1, 100), (2, 0)") ! { assert(false) return }
+
+    db.transaction(fn() !sqlite.Error {
+        db.run("UPDATE acc SET bal = bal - 25 WHERE id = 1") !>
+        db.run("UPDATE acc SET bal = bal + 25 WHERE id = 2") !>
+    }, true) ! { println(E.message) assert(false) return }
+    assert(!db.in_transaction())
+    assert((db.value("SELECT bal FROM acc WHERE id = 1") ! { assert(false) return }).to_int() == 75)
+
+    // Error rolls back automatically
+    let rolled = false
+    db.transaction(fn() !sqlite.Error {
+        db.run("UPDATE acc SET bal = 0 WHERE id = 1") !>
+        throw .error("abort tx", 0, "")
+    }) ! { rolled = E.message == "abort tx" }
+    assert(rolled)
+    assert(!db.in_transaction())
+    assert((db.value("SELECT bal FROM acc WHERE id = 1") ! { assert(false) return }).to_int() == 75)
+
+    // Savepoint helper rolls back inner failure while keeping outer work
+    db.transaction(fn() !sqlite.Error {
+        db.run("UPDATE acc SET bal = bal + 5 WHERE id = 2") !>
+        db.with_savepoint("inner_fail", fn() !sqlite.Error {
+            db.run("UPDATE acc SET bal = 999 WHERE id = 2") !>
+            throw .error("inner boom", 0, "")
+        }) ! {}
+        db.with_savepoint("inner_ok", fn() !sqlite.Error {
+            db.run("UPDATE acc SET bal = bal + 10 WHERE id = 2") !>
+        }) !>
+    }) ! { println(E.message) assert(false) return }
+    assert((db.value("SELECT bal FROM acc WHERE id = 2") ! { assert(false) return }).to_int() == 40)
+}
+
+test "Zero-copy byte collations, empty strings, remove_aggregate/collation, direct_only" {
+    let db = memory() ! { assert(false) return }
+    defer db.close()
+    db.exec("CREATE TABLE words (w TEXT)") ! { assert(false) return }
+    let list = Array[String]{ "", "Banana", "apple", "", "Cherry" }
+    each list as w : db.run("INSERT INTO words VALUES (:w)", .{ "w" => w }) ! { assert(false) return }
+
+    // String collation must safely handle empty strings (NULL/0-len pointers from SQLite)
+    db.create_collation("len_str", fn(a: String, b: String) int {
+        if a.length < b.length : return -1
+        if a.length > b.length : return 1
+        return a < b ? -1 : (a > b ? 1 : 0)
+    }) ! { assert(false) return }
+    let by_len = db.select("SELECT w FROM words ORDER BY w COLLATE len_str") ! { assert(false) return }
+    assert(by_len.length == 5)
+    assert(((by_len.get(0) !? .{})["w"] ?? sqlite.Value.of("x")).to_string() == "")
+
+    // Zero-copy byte collation
+    db.create_collation_bytes("ascii_nocase", fn(a: local &[u8], b: local &[u8]) int {
+        let min = a.length < b.length ? a.length : b.length
+        let i: uint = 0
+        while i < min {
+            let ca = a[i]
+            let cb = b[i]
+            if ca >= 'A' && ca <= 'Z' : ca += 32
+            if cb >= 'A' && cb <= 'Z' : cb += 32
+            if ca != cb : return ca < cb ? -1 : 1
+            i++
+        }
+        if a.length < b.length : return -1
+        if a.length > b.length : return 1
+        return 0
+    }) ! { assert(false) return }
+
+    let ordered = db.select("SELECT w FROM words WHERE w <> '' ORDER BY w COLLATE ascii_nocase") ! { assert(false) return }
+    assert(((ordered.get(0) !? .{})["w"] ?? sqlite.Value.null()).to_string() == "apple")
+    assert(((ordered.get(1) !? .{})["w"] ?? sqlite.Value.null()).to_string() == "Banana")
+    assert(((ordered.get(2) !? .{})["w"] ?? sqlite.Value.null()).to_string() == "Cherry")
+
+    // Remove collation
+    db.remove_collation("ascii_nocase") ! { assert(false) return }
+    let missing_coll = false
+    db.query("SELECT w FROM words ORDER BY w COLLATE ascii_nocase") ! { missing_coll = E is .syntax }
+    assert(missing_coll)
+
+    // Remove aggregate
+    db.create_aggregate("my_med", 1, fn() sqlite.Aggregate { return Median {} }) ! { assert(false) return }
+    assert((db.value("SELECT my_med(10)") ! { assert(false) return }).to_float() == 10)
+    db.remove_aggregate("my_med", 1) ! { assert(false) return }
+    let missing_agg = false
+    db.query("SELECT my_med(10)") ! { missing_agg = E is .syntax }
+    assert(missing_agg)
+
+    // direct_only blocks function inside views
+    db.create_function("secret_fn", 0, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
+        return sqlite.Value.of_int(7)
+    }, true, true) ! { assert(false) return }
+    assert((db.value("SELECT secret_fn()") ! { assert(false) return }).to_int() == 7)
+    db.exec("CREATE VIEW v_secret AS SELECT secret_fn() AS x") ! { assert(false) return }
+    let blocked = false
+    db.value("SELECT x FROM v_secret") ! { blocked = true }
+    assert(blocked)
+}
+
+test "Thread-safe InterruptHandle, progress_handler, DoS limits, and corrupt file" {
+    let db = memory() ! { assert(false) return }
+    defer db.close()
+
+    // DoS limits via set_limit / get_limit
+    let prev_sql = db.set_limit(sqlite.Limit.sql_length, 32) ! { assert(false) return }
+    assert(prev_sql > 32)
+    assert((db.get_limit(sqlite.Limit.sql_length) ! { assert(false) return }) == 32)
+    let too_long = false
+    db.query("SELECT 'this sql statement is definitely longer than thirty two bytes'") ! { too_long = true }
+    assert(too_long)
+    db.set_limit(sqlite.Limit.sql_length, prev_sql.to(uint)) ! { assert(false) return }
+
+    let prev_depth = db.set_limit(sqlite.Limit.expr_depth, 3) ! { assert(false) return }
+    let too_deep = false
+    db.query("SELECT (((((1 + 1) + 1) + 1) + 1) + 1)") ! { too_deep = true }
+    assert(too_deep)
+    db.set_limit(sqlite.Limit.expr_depth, prev_depth.to(uint)) ! { assert(false) return }
+
+    // progress_handler aborts long-running query with .interrupted
+    let ticks = Array[uint]{}
+    db.progress_handler(100, fn() bool {
+        ticks.append(1)
+        return ticks.length >= 5
+    }) ! { assert(false) return }
+    let prog_interrupted = false
+    db.value("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 10000000) SELECT sum(x) FROM cnt") ! {
+        prog_interrupted = E is .interrupted
+    }
+    assert(prog_interrupted)
+    assert(ticks.length >= 5)
+    // Clearing progress handler restores normal execution
+    db.progress_handler(0, null) ! { assert(false) return }
+    assert((db.value("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 1000) SELECT sum(x) FROM cnt") ! { assert(false) return }).to_int() == 500500)
+
+    // Cross-thread InterruptHandle cancels a running query safely
+    let handle: atomic sqlite.InterruptHandle = db.interrupt_handle()
+    assert(!handle.is_closed())
+    let group = thread.ThreadGroup[bool].new()
+    group.start(fn() bool {
+        time.sleep_ms(25)
+        handle.interrupt()
+        return true
+    }) ! { assert(false) return }
+
+    let interrupted = false
+    db.value("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 100000000) SELECT sum(x) FROM cnt") ! {
+        interrupted = E is .interrupted
+    }
+    group.await_next() _
+    assert(interrupted)
+
+    // After close, InterruptHandle reports closed and calling interrupt() is a safe no-op
+    db.close()
+    assert(handle.is_closed())
+    handle.interrupt()
+
+    // Corrupt / non-database file throws .corrupt
+    let bad_path = temp_path("not-a-db")
+    fs.write(bad_path, "this is definitely not a valid sqlite3 database file at all!!") ! { assert(false) return }
+    let corrupt_err = false
+    let bad_db = sqlite.open(bad_path, .{ journal: sqlite.Journal.keep, foreign_keys: false }) ! {
+        corrupt_err = E is .corrupt
+        remove_database(bad_path)
+        return
+    }
+    bad_db.query("SELECT * FROM sqlite_master") ! {
+        corrupt_err = E is .corrupt
+    }
+    bad_db.close()
+    remove_database(bad_path)
+    assert(corrupt_err)
+}
+
+test "Online backup with progress, concurrent writes, and backup_from" {
+    let src_path = temp_path("backup-conc-src")
+    let dst_path = temp_path("backup-conc-dst")
+    let db = sqlite.open(src_path) ! { assert(false) return }
+    db.exec("CREATE TABLE log (id INTEGER PRIMARY KEY, payload TEXT)") ! { assert(false) return }
+    db.transaction(fn() !sqlite.Error {
+        let i: uint = 0
+        while i++ < 300 {
+            db.run("INSERT INTO log (payload) VALUES (:p)", .{ "p" => "payload-" + i + "-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }) !>
+        }
+    }) ! { assert(false) return }
+
+    // Concurrent writer thread while chunked backup runs
+    let shared_src: atomic String = src_path + ""
+    let group = thread.ThreadGroup[uint].new()
+    group.start(fn() uint {
+        let w = sqlite.open(shared_src) ! return 0
+        defer w.close()
+        let i: uint = 0
+        while i++ < 25 {
+            w.run("INSERT INTO log (payload) VALUES ('concurrent')") _
+            time.sleep_ms(2)
+        }
+        return i
+    }) ! { assert(false) return }
+
+    let progress_rem = Array[uint]{}
+    let progress_tot = Array[uint]{}
+    db.backup_to(dst_path, .{
+        pages_per_step: 2
+        sleep_ms: 5
+        on_progress: fn(remaining: uint, total: uint) {
+            progress_rem.append(remaining)
+            progress_tot.append(total)
+        }
+    }) ! { println(E.message) assert(false) return }
+
+    group.await_next() _
+    assert(progress_rem.length >= 2)
+    assert((progress_rem.get(progress_rem.length - 1) !? 999) == 0)
+    assert((progress_tot.get(progress_tot.length - 1) !? 0) > 0)
+
+    // Restore backup into an in-memory database with backup_from()
+    let mem = memory() ! { assert(false) return }
+    defer mem.close()
+    mem.backup_from(dst_path) ! { println(E.message) assert(false) return }
+    let restored_count = (mem.value("SELECT count(*) FROM log") ! { assert(false) return }).to_int()
+    assert(restored_count >= 300)
+
+    // Checkpoint with explicit db_name
+    let cp = db.checkpoint(sqlite.Checkpoint.passive, "main") ! { assert(false) return }
+    assert(!cp.busy)
+
+    // backup_from missing file throws .open
+    let missing_err = false
+    mem.backup_from(dst_path + ".does-not-exist") ! { missing_err = E is .open }
+    assert(missing_err)
+
+    db.close()
+    remove_database(src_path)
+    remove_database(dst_path)
+}

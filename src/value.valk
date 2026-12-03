@@ -41,6 +41,12 @@ use valk.json
     + static fn of_blob(data: String) Value {
         return Value { type: TYPE.blob, string_value: data }
     }
+    /// Returns a blob value copied from a byte slice.
+    + static fn of_blob_bytes(data: local &[u8]) Value {
+        @unsafe
+        let text = data.length > 0 ? String.copy_from_ptr(data.data.@cast(ptr), data.length) : ""
+        return Value { type: TYPE.blob, string_value: text }
+    }
 
     /// Returns whether the value is NULL.
     + fn is_null() bool {
@@ -49,6 +55,15 @@ use valk.json
     /// Returns whether the value is a blob.
     + fn is_blob() bool {
         return this.type == TYPE.blob
+    }
+
+    /// Returns a byte slice view of the value without copying for text and blobs; numbers are
+    /// formatted and NULL returns an empty slice.
+    + fn as_bytes() &[u8] {
+        let type = this.type
+        if type == TYPE.string || type == TYPE.blob : return this.string_value.view()
+        if type == TYPE.null : return "".view()
+        return this.to_string().view()
     }
 
     /// Returns the value as text; numbers are formatted, NULL becomes "".
@@ -74,11 +89,21 @@ use valk.json
         }
         return 0
     }
+    /// Like `to_int`, but null for NULL.
+    + fn to_int_or_null() ?int {
+        if this.type == TYPE.null : return null
+        return this.to_int()
+    }
     /// Returns the value as an unsigned integer; negative numbers become 0.
     + fn to_uint() uint {
         let value = this.to_int()
         if value < 0 : return 0
         return value.to(uint)
+    }
+    /// Like `to_uint`, but null for NULL.
+    + fn to_uint_or_null() ?uint {
+        if this.type == TYPE.null : return null
+        return this.to_uint()
     }
     /// Returns the value as a float; text is parsed, NULL is 0.
     + fn to_float() float {
@@ -88,19 +113,26 @@ use valk.json
         if type == TYPE.string || type == TYPE.blob : return this.string_value.to_float() !? 0
         return 0
     }
+    /// Like `to_float`, but null for NULL.
+    + fn to_float_or_null() ?float {
+        if this.type == TYPE.null : return null
+        return this.to_float()
+    }
     /// Returns the value as a bool: any number other than 0, and the texts `1`, `true`, `t`,
-    /// `yes` and `on`, are true.
+    /// `yes` and `on` (case-insensitive), are true.
     ///
     /// SQLite has no boolean type of its own; `true` and `false` in SQL are the numbers 1 and 0.
     + fn to_bool() bool {
         let type = this.type
         if type == TYPE.int : return this.int_value != 0
         if type == TYPE.float : return this.float_value != 0
-        if type == TYPE.string {
-            let text = this.string_value
-            return text == "1" || text == "true" || text == "t" || text == "yes" || text == "on"
-        }
+        if type == TYPE.string : return bytes_to_bool(this.string_value.view())
         return false
+    }
+    /// Like `to_bool`, but null for NULL.
+    + fn to_bool_or_null() ?bool {
+        if this.type == TYPE.null : return null
+        return this.to_bool()
     }
     /// Parses the value as JSON. Returns json null when the text is not valid JSON.
     + fn to_json() json.Value {
@@ -110,6 +142,29 @@ use valk.json
         if type == TYPE.null : return json.new_null()
         return json.decode(this.to_string()) !? json.new_null()
     }
+}
+
+fn ascii_lower(ch: u8) u8 $inline {
+    return (ch >= 'A' && ch <= 'Z') ? ch + 32 : ch
+}
+
+// Case-insensitive, allocation-free check for SQLite text booleans: 1, t, on, yes, true
+fn bytes_to_bool(v: local &[u8]) bool {
+    let len = v.length
+    if len == 1 {
+        let c = ascii_lower(v[0])
+        return c == '1' || c == 't'
+    }
+    if len == 2 {
+        return ascii_lower(v[0]) == 'o' && ascii_lower(v[1]) == 'n'
+    }
+    if len == 3 {
+        return ascii_lower(v[0]) == 'y' && ascii_lower(v[1]) == 'e' && ascii_lower(v[2]) == 's'
+    }
+    if len == 4 {
+        return ascii_lower(v[0]) == 't' && ascii_lower(v[1]) == 'r' && ascii_lower(v[2]) == 'u' && ascii_lower(v[3]) == 'e'
+    }
+    return false
 }
 
 extend bool {

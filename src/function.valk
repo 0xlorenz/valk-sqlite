@@ -4,6 +4,8 @@
 // closure to call is found through the `pApp` pointer, which holds the id it was registered
 // under. The registry is a global, and globals are per thread, which matches a connection
 // belonging to one thread: the callback always runs on the thread that started the query.
+// SQLite's `xDestroy` callback removes the entry when the function is removed, overwritten, or
+// the connection closes.
 
 global registered: HashMap[uint, SqlFunction] (.{})
 global next_function_id: uint (1)
@@ -14,7 +16,6 @@ class SqlFunction {
 }
 
 extend Connection {
-    function_ids: Array[uint] (.{})
 
     /// Registers a function that SQL on this connection can call.
     ///
@@ -25,6 +26,9 @@ extend Connection {
     /// `deterministic` says that the same arguments always give the same answer, which lets
     /// SQLite use the function in an index or a `WHERE` clause it optimizes. Leave it off for a
     /// function that reads a clock, a counter or anything else that changes.
+    ///
+    /// `direct_only` restricts the function to top-level SQL statements, blocking it inside
+    /// triggers, views, and `CHECK` constraints (`SQLITE_DIRECTONLY`).
     ///
     /// ```valk
     /// db.create_function("slugify", 1, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
@@ -37,41 +41,42 @@ extend Connection {
     ///
     /// The handler runs while the query runs, on the same thread, so it may not use the
     /// connection it was registered on.
-    + fn create_function(name: String, arg_count: int, handler: fn(Array[Value])(Value !Error), deterministic: bool (false)) !Error {
+    + fn create_function(name: String, arg_count: int, handler: fn(Array[Value])(Value !Error), deterministic: bool (false), direct_only: bool (false)) !Error {
         @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
+        if arg_count < -1 || arg_count > 127 : throw .syntax("Function arg_count must be between -1 and 127", SQLITE_RANGE, "CREATE FUNCTION " + name)
 
         let id = next_function_id++
         registered.set(id, SqlFunction { name: name, handler: handler })
 
         let encoding: i32 = SQLITE_UTF8
         if deterministic : encoding |= SQLITE_DETERMINISTIC
+        if direct_only : encoding |= SQLITE_DIRECTONLY
         let trampoline: fnptr(CONTEXT, i32, ptr)() = call_sql_function
+        let destroy: fnptr(?ptr)() = destroy_sql_function
         let code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), encoding,
-            id.@cast(ptr), trampoline.@cast(ptr), null, null, null)
+            id.@cast(ptr), trampoline.@cast(ptr), null, null, destroy.@cast(ptr))
         if code != SQLITE_OK {
             registered.remove(id)
             this.fail(code, "CREATE FUNCTION " + name)
         }
-        this.function_ids.append(id)
     }
 
     /// Removes a function that was registered with `create_function`.
     + fn remove_function(name: String, arg_count: int) !Error {
         @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
+        if arg_count < -1 || arg_count > 127 : throw .syntax("Function arg_count must be between -1 and 127", SQLITE_RANGE, "DROP FUNCTION " + name)
         let code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), SQLITE_UTF8, null, null, null, null, null)
         if code != SQLITE_OK : this.fail(code, "DROP FUNCTION " + name)
-        // The closure stays in the registry: SQLite may still be running a statement that uses it
     }
+}
 
-    // Frees the closures of this connection; called when it closes
-    fn release_functions() {
-        each this.function_ids as id {
-            registered.remove(id)
-        }
-        this.function_ids.clear()
-    }
+fn destroy_sql_function(app: ?ptr) {
+    if !isset(app) : return
+    let id = app.@cast(uint)
+    if in_gc_free : queue_cleanup(CLEANUP_FUNC, id)
+    else : registered.remove(id)
 }
 
 // The one C entry point: every registered function comes through here
@@ -88,9 +93,10 @@ fn call_sql_function(context: CONTEXT, arg_count: i32, args: ptr) {
     }
 
     // `args` is an array of pointers to the values
-    let values = Array[Value].new(arg_count.to(uint))
+    let count: uint = arg_count > 0 ? arg_count.to(uint) : 0
+    let values = Array[Value].new(count)
     let i: uint = 0
-    while i < arg_count.to(uint) {
+    while i < count {
         let value = args.@cast(*[?VALUE])[i]
         if !isset(value) : values.append(Value.null())
         else : values.append(read_sql_value(value))
@@ -111,9 +117,9 @@ fn read_sql_value(value: VALUE) Value {
     if type == SQLITE_INTEGER : return Value { type: TYPE.int, int_value: sqlite3_value_int64(value).to(int) }
     if type == SQLITE_FLOAT : return Value { type: TYPE.float, float_value: sqlite3_value_double(value).to(float) }
     let data = sqlite3_value_blob(value)
-    let length = sqlite3_value_bytes(value).to(uint)
+    let length = sqlite3_value_bytes(value)
     let bytes = ""
-    if isset(data) && length > 0 : bytes = String.copy_from_ptr(data, length)
+    if isset(data) && length > 0 : bytes = String.copy_from_ptr(data, length.to(uint))
     return Value {
         type: type == SQLITE_BLOB ? TYPE.blob : TYPE.string
         string_value: bytes
@@ -136,13 +142,15 @@ fn set_function_result(context: CONTEXT, value: Value) {
         return
     }
     let bytes = value.string_value
+    let raw = bytes.length > 0 ? bytes.data : "".data
     // SQLITE_TRANSIENT: sqlite copies the bytes, which it must, since this string is owned by
     // the garbage collector
-    if type == TYPE.blob : sqlite3_result_blob64(context, bytes.data, bytes.length.to(u64), sqlite_transient())
-    else : sqlite3_result_text64(context, bytes.data, bytes.length.to(u64), sqlite_transient(), 1)
+    if type == TYPE.blob : sqlite3_result_blob64(context, raw, bytes.length.to(u64), sqlite_transient())
+    else : sqlite3_result_text64(context, raw, bytes.length.to(u64), sqlite_transient(), 1)
 }
 
 fn set_function_error(context: CONTEXT, message: String) {
     @unsafe
-    sqlite3_result_error(context, message.data, message.length.to(i32))
+    let raw = message.length > 0 ? message.data : "".data
+    sqlite3_result_error(context, raw, clamp_i32(message.length))
 }

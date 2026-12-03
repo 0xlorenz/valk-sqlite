@@ -10,8 +10,8 @@
         "sql": {
             "src": "github.com/0xlorenz/valk-sql",
             "version": "0.5.x",
-            "current": "0.5.0",
-            "current_hash": "e5668f1ee7f5e68edbac2bd9899d0cd325f5612f"
+            "current": "0.5.1",
+            "current_hash": "dcd8b9856fbe1838cac029255e0af8d34f42cacf"
         }
     }
 }

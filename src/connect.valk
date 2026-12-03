@@ -1,5 +1,3 @@
-use valk.fs
-
 /// How SQLite keeps the rollback journal, which decides how readers and writers get along.
 + enum Journal {
     /// The write-ahead log: readers and one writer work at the same time. This is what a
@@ -22,6 +20,21 @@ use valk.fs
     keep
 }
 
+/// How aggressively SQLite flushes writes to disk (`PRAGMA synchronous`).
++ enum Synchronous {
+    /// No syncs at all; fastest, but a power loss can corrupt the database.
+    off
+    /// Syncs at critical moments; the standard companion to WAL mode, safe against crashes
+    /// while much faster than `full`.
+    normal
+    /// Syncs every transaction; SQLite's default.
+    full
+    /// Like `full`, plus extra directory syncs after deleting a rollback journal.
+    extra
+    /// Whatever SQLite or the database already uses.
+    keep
+}
+
 /// The settings a database is opened with.
 + class OpenOptions {
     /// Opens the database for reading only. Writing then throws `readonly`.
@@ -34,8 +47,11 @@ use valk.fs
     /// Whether foreign keys are enforced. SQLite leaves them off; this package turns them on,
     /// since a foreign key that is not enforced is usually a surprise.
     + foreign_keys: bool (true)
-    /// The journal mode to set. Left alone for a database in memory.
+    /// The journal mode to set. Left alone for a database in memory or opened read-only.
     + journal: Journal (Journal.wal)
+    /// The `PRAGMA synchronous` level to set. Left alone for a database in memory, opened
+    /// read-only, or when set to `Synchronous.keep`.
+    + synchronous: Synchronous (Synchronous.keep)
     /// Whether the path may be a `file:` URI with settings of its own.
     + uri: bool (false)
     /// After how many pages in the WAL a commit checkpoints it, see
@@ -69,6 +85,7 @@ use valk.fs
 }
 
 fn open_database(path: String, options: OpenOptions) Connection !Error {
+    drain_pending_cleanups()
     @unsafe
     let flags: i32 = SQLITE_OPEN_NOMUTEX
     if options.read_only : flags |= SQLITE_OPEN_READONLY
@@ -93,7 +110,7 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
     let con = Connection {
         db: handle
         path: path
-        in_memory: path == ":memory:" || path.starts_with("file::memory:")
+        in_memory: is_memory_path(path, options.uri)
     }
     con.init(options) ! {
         con.close()
@@ -136,6 +153,8 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
     //
     statements: Map[Statement] (.{})
     order: Array[String] (.{}) // Cache keys, least recently used first
+    prepared_statements: Array[Weak[Statement]] (.{})
+    open_blobs: Array[Weak[Blob]] (.{})
     current: ?Statement (null)
     state: uint (STATE_IDLE)
     binds: Array[Value] (.{})
@@ -143,10 +162,13 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
 
     fn init(options: OpenOptions) !Error {
         @unsafe
-        if options.busy_timeout_ms > 0 : sqlite3_busy_timeout(this.db, options.busy_timeout_ms.to(i32))
+        if options.busy_timeout_ms > 0 : sqlite3_busy_timeout(this.db, clamp_i32(options.busy_timeout_ms))
         if options.foreign_keys : this.exec("PRAGMA foreign_keys = ON") !>
-        if !this.in_memory && options.journal != Journal.keep {
+        if !this.in_memory && !options.read_only && options.journal != Journal.keep {
             this.exec("PRAGMA journal_mode = " + journal_name(options.journal)) !>
+        }
+        if !this.in_memory && !options.read_only && options.synchronous != Synchronous.keep {
+            this.exec("PRAGMA synchronous = " + synchronous_name(options.synchronous)) !>
         }
         let pages = options.wal_autocheckpoint
         if isset(pages) : this.set_wal_autocheckpoint(pages) !>
@@ -178,7 +200,8 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
     /// Runs one or more statements and reads no rows, for schema changes and scripts.
     ///
     /// The statements are separated by `;`. Placeholders cannot be used here; `query` is for
-    /// statements with values in them.
+    /// statements with values in them. Statements that produce rows (such as `RETURNING` or
+    /// `PRAGMA` statements) are stepped completely to the end.
     + fn exec(sql: String) !Error {
         if this.closed : throw .closed("The connection is closed", 0, "")
         this.stop()
@@ -188,14 +211,24 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
         while true {
             rest = trim_space(rest)
             if rest.length == 0 : return
+            if rest.length > i32.$max.to(uint) {
+                throw .error("SQL statement exceeds maximum length", SQLITE_TOOBIG, "")
+            }
             let stmt: ?STMT = null
             let tail: ?ptr = null
             let code = sqlite3_prepare_v2(this.db, rest.data, rest.length.to(i32), @ref(stmt), @ref(tail))
             if code != SQLITE_OK : this.fail(code, rest)
             if !isset(stmt) : return // Only whitespace or a comment was left
             let step = sqlite3_step(stmt)
+            while step == SQLITE_ROW {
+                step = sqlite3_step(stmt)
+            }
+            if step != SQLITE_DONE {
+                let message: String = sqlite3_errmsg(this.db)
+                sqlite3_finalize(stmt)
+                throw_code(step, message, rest)
+            }
             sqlite3_finalize(stmt)
-            if step != SQLITE_DONE && step != SQLITE_ROW : this.fail(step, rest)
             this.read_counters()
             // Continue with what follows this statement
             if !isset(tail) : return
@@ -219,89 +252,248 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
         return sqlite3_db_readonly(this.db, "main".data_cstring) == 1
     }
 
-    /// Stops the query that is running on this connection from another thread.
+    /// Returns the total number of rows inserted, updated or deleted since this connection was
+    /// opened.
+    + fn total_changes() uint {
+        @unsafe
+        if this.closed : return 0
+        let count = sqlite3_total_changes(this.db)
+        return count > 0 ? count.to(uint) : 0
+    }
+
+    /// Returns the file path of the database named `name` (default `"main"`), or `""` when the
+    /// connection is closed, in-memory, temporary, or has no database with that name.
+    + fn db_filename(name: String ("main")) String {
+        @unsafe
+        if this.closed : return ""
+        let file = sqlite3_db_filename(this.db, name.data_cstring)
+        if !isset(file) : return ""
+        return file.to(String)
+    }
+
+    /// Sets how long statements wait for another connection to release a lock, in milliseconds,
+    /// before throwing `busy`. Setting 0 disables waiting.
+    + fn set_busy_timeout(ms: uint) !Error {
+        @unsafe
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let code = sqlite3_busy_timeout(this.db, clamp_i32(ms))
+        if code != SQLITE_OK : this.fail(code, "")
+    }
+
+    /// Stops the query that is running on this connection.
     ///
-    /// The call that is waiting throws `interrupted`. Nothing else uses it, since a statement
-    /// blocks the thread that runs it.
+    /// For stopping a running query safely from another thread, obtain an `InterruptHandle`
+    /// with `interrupt_handle()` and call `handle.interrupt()` on it instead.
     + fn interrupt() {
         @unsafe
+        let state = this.interrupt_state
+        if isset(state) {
+            interrupt_state_acquire(state)
+            let db = state.db
+            if isset(db) : sqlite3_interrupt(db)
+            interrupt_state_release(state)
+            return
+        }
         if this.closed : return
         sqlite3_interrupt(this.db)
     }
 
     /// Runs `PRAGMA name = value`, for a setting this package has no option for.
+    ///
+    /// `name` must be a valid SQLite pragma identifier (optionally prefixed with `schema.`).
     + fn set_pragma(name: String, value: String) !Error {
-        this.exec("PRAGMA " + name + " = " + value) !>
-    }
-    /// Returns the value of `PRAGMA name`, or "" when it has none.
-    + fn get_pragma(name: String) String !Error {
-        this.query("PRAGMA " + name) !>
-        let value = this.fetch_value() !>
-        return value.to_string()
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        validate_pragma_name(name) !>
+        let sql = "PRAGMA " + name + " = " + value
+        this.stop()
+        if this.debug : println("EXEC: " + sql)
+        let statement = this.prepare_statement(sql) !>
+        @unsafe
+        let step = sqlite3_step(statement.stmt)
+        while step == SQLITE_ROW {
+            step = sqlite3_step(statement.stmt)
+        }
+        if step != SQLITE_DONE {
+            let message: String = sqlite3_errmsg(this.db)
+            statement.finalize()
+            throw_code(step, message, sql)
+        }
+        statement.finalize()
+        this.read_counters()
     }
 
-    /// Closes the connection and releases every prepared statement. Further calls throw
-    /// `closed`.
+    /// Returns the value of `PRAGMA name`, or "" when it has none.
+    ///
+    /// `name` must be a valid SQLite pragma identifier (optionally prefixed with `schema.`).
+    + fn get_pragma(name: String) String !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        validate_pragma_name(name) !>
+        let val = this.value("PRAGMA " + name) !>
+        return val.to_string()
+    }
+
+    /// Releases every cached prepared statement on this connection.
+    + fn clear_statement_cache() {
+        let current = this.current
+        each this.statements as statement {
+            if isset(current) && statement == current {
+                statement.ephemeral = true
+            } else {
+                statement.finalize()
+            }
+        }
+        this.statements.clear()
+        this.order.clear()
+    }
+
+    /// Closes the connection and releases every prepared statement and open blob handle.
+    /// Further calls throw `closed`.
     + fn close() {
         @unsafe
         if this.closed : return
         this.closed = true
+        this.detach_interrupt_handle()
         this.stop()
         each this.statements as statement {
             statement.finalize()
         }
         this.statements.clear()
         this.order.clear()
-        this.release_functions()
-        this.release_aggregates()
+        each this.prepared_statements as weak {
+            let stmt = weak.get()
+            if isset(stmt) : stmt.finalize()
+        }
+        this.prepared_statements.clear()
+        each this.open_blobs as weak {
+            let blob = weak.get()
+            if isset(blob) : blob.close_handle()
+        }
+        this.open_blobs.clear()
         this.release_wal_hook()
+        this.release_progress_handler()
         this.current = null
+        // SQLite invokes xDestroy on every registered function, aggregate and collation here
         sqlite3_close_v2(this.db)
+        drain_pending_cleanups()
+    }
+
+    fn gc_free() {
+        @unsafe
+        if this.closed : return
+        this.closed = true
+        this.detach_interrupt_handle()
+        if this.wal_hook_id > 0 {
+            sqlite3_wal_hook(this.db, null, null)
+            queue_cleanup(CLEANUP_WAL, this.wal_hook_id)
+            this.wal_hook_id = 0
+        }
+        if this.progress_handler_id > 0 {
+            sqlite3_progress_handler(this.db, 0, null, null)
+            queue_cleanup(CLEANUP_PROGRESS, this.progress_handler_id)
+            this.progress_handler_id = 0
+        }
+        in_gc_free = true
+        sqlite3_close_v2(this.db)
+        in_gc_free = false
+    }
+
+    // Tracks a user-prepared statement weakly so `close()` can finalize it without pinning
+    // abandoned statements in memory
+    fn track_prepared(statement: Statement) {
+        if this.prepared_statements.length >= 32 : this.prune_prepared()
+        this.prepared_statements.append(Weak[Statement].new(statement))
+    }
+
+    fn prune_prepared() {
+        let kept = Array[Weak[Statement]].new(this.prepared_statements.length)
+        each this.prepared_statements as weak {
+            let stmt = weak.get()
+            if isset(stmt) && !stmt.finalized : kept.append(weak)
+        }
+        this.prepared_statements = kept
+    }
+
+    fn track_blob(blob: Blob) {
+        if this.open_blobs.length >= 32 : this.prune_blobs()
+        this.open_blobs.append(Weak[Blob].new(blob))
+    }
+
+    fn prune_blobs() {
+        let kept = Array[Weak[Blob]].new(this.open_blobs.length)
+        each this.open_blobs as weak {
+            let blob = weak.get()
+            if isset(blob) && !blob.closed : kept.append(weak)
+        }
+        this.open_blobs = kept
     }
 
     // Stops the running query, so that the next one starts clean
     fn stop() {
         let current = this.current
         if isset(current) {
-            current.rewind()
+            this.release_statement(current)
             this.current = null
         }
         this.state = STATE_IDLE
         this.row_open = false
     }
 
+    fn release_statement(statement: Statement) {
+        if statement.ephemeral : statement.finalize()
+        else : statement.rewind()
+    }
+
     fn read_counters() {
         @unsafe
-        this.affected_rows = sqlite3_changes(this.db).to(uint)
+        let changes = sqlite3_changes(this.db)
+        this.affected_rows = changes > 0 ? changes.to(uint) : 0
         this.last_insert_id = sqlite3_last_insert_rowid(this.db).to(int)
     }
 
     // Turns a SQLite result code into a thrown error
     fn fail(code: i32, sql: String) !Error $throw {
         @unsafe
-        let message: String = sqlite3_errmsg(this.db)
-        let result = code.to(int)
-        let base = code & 0xff
-        if base == SQLITE_BUSY || base == SQLITE_LOCKED {
-            throw .busy(message, result, sql)
-        }
-        if base == SQLITE_CONSTRAINT {
-            throw .constraint(message, result, sql)
-        }
-        if base == SQLITE_READONLY || base == SQLITE_PERM || base == SQLITE_AUTH {
-            throw .readonly(message, result, sql)
-        }
-        if base == SQLITE_CORRUPT || base == SQLITE_NOTADB {
-            throw .corrupt(message, result, sql)
-        }
-        if base == SQLITE_INTERRUPT {
-            throw .interrupted(message, result, sql)
-        }
-        if base == SQLITE_ERROR || base == SQLITE_RANGE || base == SQLITE_MISMATCH {
-            throw .syntax(message, result, sql)
-        }
-        throw .error(message, result, sql)
+        fail_db(this.db, code, sql)
     }
+}
+
+fn is_memory_path(path: String, uri: bool) bool {
+    if path == ":memory:" || path.starts_with("file::memory:") : return true
+    if !uri || !path.starts_with("file:") : return false
+    let q = path.index_of_byte('?') ! return false
+    let query = path.range(q + 1, path.length - q - 1)
+    let hash = query.index_of_byte('#') !? query.length
+    if hash < query.length : query = query.range(0, hash)
+    let parts = query.split("&")
+    each parts as part {
+        if part == "mode=memory" : return true
+    }
+    return false
+}
+
+fn validate_pragma_name(name: String) !Error {
+    if name.length == 0 : throw .syntax("Pragma name cannot be empty", 0, "")
+    let dot_seen = false
+    let seg_len: uint = 0
+    let i: uint = 0
+    while i < name.length {
+        let ch = name[i++]
+        if ch == '.' {
+            if dot_seen || seg_len == 0 : throw .syntax("Invalid pragma name: '" + name + "'", 0, "")
+            dot_seen = true
+            seg_len = 0
+            continue
+        }
+        let is_alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+        let is_digit = ch >= '0' && ch <= '9'
+        if seg_len == 0 {
+            if !is_alpha : throw .syntax("Invalid pragma name: '" + name + "'", 0, "")
+        } else {
+            if !is_alpha && !is_digit : throw .syntax("Invalid pragma name: '" + name + "'", 0, "")
+        }
+        seg_len++
+    }
+    if seg_len == 0 : throw .syntax("Invalid pragma name: '" + name + "'", 0, "")
 }
 
 // `String.trim` removes copies of a whole string, so whitespace is trimmed byte by byte
@@ -324,4 +516,11 @@ fn journal_name(journal: Journal) String {
     if journal == Journal.persist : return "PERSIST"
     if journal == Journal.memory : return "MEMORY"
     return "OFF"
+}
+
+fn synchronous_name(sync: Synchronous) String {
+    if sync == Synchronous.off : return "OFF"
+    if sync == Synchronous.normal : return "NORMAL"
+    if sync == Synchronous.full : return "FULL"
+    return "EXTRA"
 }

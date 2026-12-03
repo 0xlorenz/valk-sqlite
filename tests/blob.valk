@@ -1,0 +1,76 @@
+use sqlite
+
+test "Incremental streaming BLOB I/O" {
+    let db = memory() ! { assert(false) return }
+    defer db.close()
+    db.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB)") ! { assert(false) return }
+
+    // Allocate a 64 KiB blob using zeroblob() and stream-write in 4 KiB chunks
+    let total_size: uint = 65536
+    db.run("INSERT INTO blobs (data) VALUES (zeroblob(:n))", .{ "n" => total_size }) ! { assert(false) return }
+    let row1 = db.last_insert_id
+
+    let blob = db.open_blob("blobs", "data", row1, true) ! { println(E.message) assert(false) return }
+    assert(blob.size() == total_size)
+    assert(!blob.closed)
+
+    let chunk_size: uint = 4096
+    let chunk = ByteBuffer.new(chunk_size)
+    let off: uint = 0
+    while off < total_size {
+        chunk.clear()
+        let j: uint = 0
+        while j < chunk_size {
+            chunk.write_byte(((off + j) % 251).to(u8))
+            j++
+        }
+        blob.write_at(off, chunk.view()) ! { println(E.message) assert(false) return }
+        off += chunk_size
+    }
+
+    // Stream-read back in 1000-byte chunks (unaligned with write size)
+    let read_buf = ByteBuffer.new(1000)
+    read_buf.resize(1000)
+    off = 0
+    while off < total_size {
+        let got = blob.read_into(off, read_buf.view()) ! { println(E.message) assert(false) return }
+        assert(got > 0)
+        let j: uint = 0
+        while j < got {
+            assert(read_buf[j] == ((off + j) % 251).to(u8))
+            j++
+        }
+        off += got
+    }
+    // Reading at or past EOF returns 0
+    assert((blob.read_into(total_size, read_buf.view()) ! { assert(false) return }) == 0)
+
+    // Bounds check on write_at
+    let oob = false
+    blob.write_at(total_size - 10, read_buf.view()) ! { oob = E is .error }
+    assert(oob)
+
+    // Reopen on a second row
+    db.run("INSERT INTO blobs (data) VALUES (:d)", .{ "d" => sqlite.Value.of_blob("hello blob world") }) ! { assert(false) return }
+    let row2 = db.last_insert_id
+    blob.reopen(row2) ! { println(E.message) assert(false) return }
+    assert(blob.size() == 16)
+    assert((blob.read_all() ! { assert(false) return }) == "hello blob world")
+    blob.close()
+    assert(blob.closed)
+
+    // Operations after close throw .closed
+    let closed_err = false
+    blob.read_all() ! { closed_err = E is .closed }
+    assert(closed_err)
+
+    // Read-only blob rejects write_at with .readonly
+    let ro_blob = db.open_blob("blobs", "data", row2, false) ! { assert(false) return }
+    let ro_err = false
+    ro_blob.write_at(0, "abc".view()) ! { ro_err = E is .readonly }
+    assert(ro_err)
+
+    // Closing the connection closes tracked open blobs
+    db.close()
+    assert(ro_blob.closed)
+}

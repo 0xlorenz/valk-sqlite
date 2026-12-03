@@ -2,12 +2,14 @@
 //
 // An aggregate keeps state while it walks the rows, so every aggregation gets an object of its
 // own. SQLite hands out a few bytes of scratch per aggregation (`sqlite3_aggregate_context`),
-// which is used to hold the id of that object.
+// which is used to hold the id of that object. SQLite's `xDestroy` callback cleans up registered
+// closures when an aggregate or collation is removed, overwritten, or the connection closes.
 
 global registered_aggregates: HashMap[uint, AggregateFunction] (.{})
 global live_aggregates: HashMap[uint, Aggregate] (.{})
 global next_aggregate_id: uint (1)
 global registered_collations: HashMap[uint, CollationFunction] (.{})
+global registered_byte_collations: HashMap[uint, ByteCollationFunction] (.{})
 
 class AggregateFunction {
     name: String
@@ -17,6 +19,11 @@ class AggregateFunction {
 class CollationFunction {
     name: String
     compare: fn(String, String)(int)
+}
+
+class ByteCollationFunction {
+    name: String
+    compare: fn(local &[u8], local &[u8])(int)
 }
 
 /// What an aggregate function does with the rows it is given.
@@ -31,13 +38,12 @@ class CollationFunction {
 }
 
 extend Connection {
-    aggregate_ids: Array[uint] (.{})
-    collation_ids: Array[uint] (.{})
 
     /// Registers an aggregate function, which SQL can use like `count` or `sum`.
     ///
     /// `new_state` is called once per aggregation and returns the object that collects the
     /// rows; `arg_count` is how many arguments the function takes, or -1 for any number.
+    /// `direct_only` restricts the aggregate to top-level SQL (`SQLITE_DIRECTONLY`).
     ///
     /// ```valk
     /// class Median is sqlite.Aggregate {
@@ -55,24 +61,35 @@ extend Connection {
     /// db.create_aggregate("median", 1, fn() sqlite.Aggregate { return Median {} }) ! panic("%{E.message}")
     /// let middle = db.value("SELECT median(score) FROM results") ! panic("%{E.message}")
     /// ```
-    + fn create_aggregate(name: String, arg_count: int, new_state: fn()(Aggregate), deterministic: bool (false)) !Error {
+    + fn create_aggregate(name: String, arg_count: int, new_state: fn()(Aggregate), deterministic: bool (false), direct_only: bool (false)) !Error {
         @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
+        if arg_count < -1 || arg_count > 127 : throw .syntax("Aggregate arg_count must be between -1 and 127", SQLITE_RANGE, "CREATE AGGREGATE " + name)
 
         let id = next_function_id++
         registered_aggregates.set(id, AggregateFunction { name: name, new_state: new_state })
 
         let encoding: i32 = SQLITE_UTF8
         if deterministic : encoding |= SQLITE_DETERMINISTIC
+        if direct_only : encoding |= SQLITE_DIRECTONLY
         let step: fnptr(CONTEXT, i32, ptr)() = call_aggregate_step
         let final: fnptr(CONTEXT)() = call_aggregate_final
+        let destroy: fnptr(?ptr)() = destroy_aggregate
         let code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), encoding,
-            id.@cast(ptr), null, step.@cast(ptr), final.@cast(ptr), null)
+            id.@cast(ptr), null, step.@cast(ptr), final.@cast(ptr), destroy.@cast(ptr))
         if code != SQLITE_OK {
             registered_aggregates.remove(id)
             this.fail(code, "CREATE AGGREGATE " + name)
         }
-        this.aggregate_ids.append(id)
+    }
+
+    /// Removes an aggregate function that was registered with `create_aggregate`.
+    + fn remove_aggregate(name: String, arg_count: int) !Error {
+        @unsafe
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        if arg_count < -1 || arg_count > 127 : throw .syntax("Aggregate arg_count must be between -1 and 127", SQLITE_RANGE, "DROP AGGREGATE " + name)
+        let code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), SQLITE_UTF8, null, null, null, null, null)
+        if code != SQLITE_OK : this.fail(code, "DROP AGGREGATE " + name)
     }
 
     /// Registers a collation: a way of ordering text, used with `COLLATE` and by an index.
@@ -81,6 +98,8 @@ extend Connection {
     /// positive number when `right` sorts first. It must be consistent, or the ordering of a
     /// query becomes unpredictable: equal arguments always 0, and the same pair always the same
     /// answer.
+    ///
+    /// For zero-allocation comparisons on large sorts or indexes, prefer `create_collation_bytes`.
     ///
     /// ```valk
     /// db.create_collation("nocase_unicode", fn(left: String, right: String) int {
@@ -99,26 +118,65 @@ extend Connection {
         let id = next_function_id++
         registered_collations.set(id, CollationFunction { name: name, compare: compare })
 
-        let trampoline: fnptr(?ptr, i32, ptr, i32, ptr)(i32) = call_collation
-        let code = sqlite3_create_collation_v2(this.db, name.data_cstring, SQLITE_UTF8, id.@cast(ptr), trampoline.@cast(ptr), null)
+        let trampoline: fnptr(?ptr, i32, ?ptr, i32, ?ptr)(i32) = call_collation
+        let destroy: fnptr(?ptr)() = destroy_collation
+        let code = sqlite3_create_collation_v2(this.db, name.data_cstring, SQLITE_UTF8, id.@cast(ptr), trampoline.@cast(ptr), destroy.@cast(ptr))
         if code != SQLITE_OK {
             registered_collations.remove(id)
             this.fail(code, "CREATE COLLATION " + name)
         }
-        this.collation_ids.append(id)
     }
 
-    // Frees what this connection registered; called when it closes
-    fn release_aggregates() {
-        each this.aggregate_ids as id {
-            registered_aggregates.remove(id)
+    /// Registers a zero-copy collation that receives direct byte slices over SQLite's UTF-8
+    /// text without allocating `String` copies on every comparison.
+    ///
+    /// Ideal for large `ORDER BY` sorts and indexes where a string collation would allocate
+    /// twice per comparison.
+    + fn create_collation_bytes(name: String, compare: fn(local &[u8], local &[u8])(int)) !Error {
+        @unsafe
+        if this.closed : throw .closed("The connection is closed", 0, "")
+
+        let id = next_function_id++
+        registered_byte_collations.set(id, ByteCollationFunction { name: name, compare: compare })
+
+        let trampoline: fnptr(?ptr, i32, ?ptr, i32, ?ptr)(i32) = call_collation_bytes
+        let destroy: fnptr(?ptr)() = destroy_byte_collation
+        let code = sqlite3_create_collation_v2(this.db, name.data_cstring, SQLITE_UTF8, id.@cast(ptr), trampoline.@cast(ptr), destroy.@cast(ptr))
+        if code != SQLITE_OK {
+            registered_byte_collations.remove(id)
+            this.fail(code, "CREATE COLLATION " + name)
         }
-        this.aggregate_ids.clear()
-        each this.collation_ids as id {
-            registered_collations.remove(id)
-        }
-        this.collation_ids.clear()
     }
+
+    /// Removes a collation that was registered with `create_collation` or
+    /// `create_collation_bytes`.
+    + fn remove_collation(name: String) !Error {
+        @unsafe
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let code = sqlite3_create_collation_v2(this.db, name.data_cstring, SQLITE_UTF8, null, null, null)
+        if code != SQLITE_OK : this.fail(code, "DROP COLLATION " + name)
+    }
+}
+
+fn destroy_aggregate(app: ?ptr) {
+    if !isset(app) : return
+    let id = app.@cast(uint)
+    if in_gc_free : queue_cleanup(CLEANUP_AGG, id)
+    else : registered_aggregates.remove(id)
+}
+
+fn destroy_collation(app: ?ptr) {
+    if !isset(app) : return
+    let id = app.@cast(uint)
+    if in_gc_free : queue_cleanup(CLEANUP_COLL, id)
+    else : registered_collations.remove(id)
+}
+
+fn destroy_byte_collation(app: ?ptr) {
+    if !isset(app) : return
+    let id = app.@cast(uint)
+    if in_gc_free : queue_cleanup(CLEANUP_BYTE_COLL, id)
+    else : registered_byte_collations.remove(id)
 }
 
 // One row of an aggregation
@@ -128,9 +186,10 @@ fn call_aggregate_step(context: CONTEXT, arg_count: i32, args: ptr) {
         set_function_error(context, E.message)
         return
     }
-    let values = Array[Value].new(arg_count.to(uint))
+    let count: uint = arg_count > 0 ? arg_count.to(uint) : 0
+    let values = Array[Value].new(count)
     let i: uint = 0
-    while i < arg_count.to(uint) {
+    while i < count {
         let value = args.@cast(*[?VALUE])[i]
         if !isset(value) : values.append(Value.null())
         else : values.append(read_sql_value(value))
@@ -142,17 +201,35 @@ fn call_aggregate_step(context: CONTEXT, arg_count: i32, args: ptr) {
     }
 }
 
-// The end of an aggregation: the result, and the state is dropped
+// The end of an aggregation: passes 0 to sqlite3_aggregate_context per SQLite's rule, always
+// cleans up any live state, and answers from a fresh state when zero rows were stepped
 fn call_aggregate_final(context: CONTEXT) {
     @unsafe
-    let state = aggregate_state(context) ! {
-        set_function_error(context, E.message)
-        return
-    }
     let slot = sqlite3_aggregate_context(context, 0)
+    let id: uint = 0
     if isset(slot) {
-        let id = slot.@cast(*uint)[0]
+        id = slot.@cast(*uint)[0]
+        slot.@cast(*uint)[0] = 0
+    }
+    let state: ?Aggregate = null
+    if id != 0 {
+        state = live_aggregates.get(id) !? null
         live_aggregates.remove(id)
+        if !isset(state) {
+            set_function_error(context, "The state of this aggregation is gone")
+            return
+        }
+    } else {
+        let data = sqlite3_user_data(context)
+        if !isset(data) {
+            set_function_error(context, "This aggregate function is not registered")
+            return
+        }
+        let entry = registered_aggregates.get(data.@cast(uint)) ! {
+            set_function_error(context, "This aggregate function is no longer registered")
+            return
+        }
+        state = entry.new_state()
     }
     let result = state.finish() ! {
         set_function_error(context, E.message)
@@ -170,10 +247,9 @@ fn aggregate_state(context: CONTEXT) Aggregate !Error {
         throw .error("This aggregate function is no longer registered", 0, "")
     }
 
-    // Eight bytes of scratch per aggregation, which hold the id of the state object. A `FINAL`
-    // over no rows at all gets no scratch, and answers from a state of its own.
+    // Eight bytes of scratch per aggregation, which hold the id of the state object.
     let slot = sqlite3_aggregate_context(context, size_of(uint).to(i32))
-    if !isset(slot) : return entry.new_state()
+    if !isset(slot) : throw .error("Out of memory allocating aggregate context", 0, "")
 
     let id = slot.@cast(*uint)[0]
     if id != 0 {
@@ -190,12 +266,31 @@ fn aggregate_state(context: CONTEXT) Aggregate !Error {
 }
 
 // Two pieces of text, ordered by a closure
-fn call_collation(app: ?ptr, left_length: i32, left_data: ptr, right_length: i32, right_data: ptr) i32 {
+fn call_collation(app: ?ptr, left_length: i32, left_data: ?ptr, right_length: i32, right_data: ?ptr) i32 {
     @unsafe
     if !isset(app) : return 0
     let entry = registered_collations.get(app.@cast(uint)) ! return 0
-    let left = String.copy_from_ptr(left_data, left_length.to(uint))
-    let right = String.copy_from_ptr(right_data, right_length.to(uint))
+    let left = isset(left_data) && left_length > 0 ? String.copy_from_ptr(left_data, left_length.to(uint)) : ""
+    let right = isset(right_data) && right_length > 0 ? String.copy_from_ptr(right_data, right_length.to(uint)) : ""
+    let result = entry.compare(left, right)
+    if result < 0 : return -1
+    if result > 0 : return 1
+    return 0
+}
+
+// Zero-copy byte-slice collation entry point
+fn call_collation_bytes(app: ?ptr, left_length: i32, left_data: ?ptr, right_length: i32, right_data: ?ptr) i32 {
+    @unsafe
+    if !isset(app) : return 0
+    let entry = registered_byte_collations.get(app.@cast(uint)) ! return 0
+    let left: &[u8] = empty_bytes()
+    if isset(left_data) && left_length > 0 {
+        left = [u8]{ owner: null, data: left_data.@cast(*[u8]), length: left_length.to(uint) }
+    }
+    let right: &[u8] = empty_bytes()
+    if isset(right_data) && right_length > 0 {
+        right = [u8]{ owner: null, data: right_data.@cast(*[u8]), length: right_length.to(uint) }
+    }
     let result = entry.compare(left, right)
     if result < 0 : return -1
     if result > 0 : return 1

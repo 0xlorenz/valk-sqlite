@@ -14,6 +14,10 @@ Namespaces: [main](#main)
 + enum Checkpoint { passive, full, restart, truncate }
 // How SQLite keeps the rollback journal, which decides how readers and writers get along.
 + enum Journal { wal, delete, truncate, persist, memory, off, keep }
+// Run-time limits enforced by SQLite on a connection (`sqlite3_limit`), useful for defending against resource exhaustion on complex or untrusted queries.
++ enum Limit { length, sql_length, column, expr_depth, compound_select, vdbe_op, function_arg, attached, like_pattern_length, variable_number, trigger_depth, worker_threads }
+// How aggressively SQLite flushes writes to disk (`PRAGMA synchronous`).
++ enum Synchronous { off, normal, full, extra, keep }
 // The kinds of `Value`, which are the storage classes of SQLite.
 + enum TYPE { null, int, float, string, blob }
 ```
@@ -44,6 +48,44 @@ Namespaces: [main](#main)
     + fn finish() Value !Error
     // Takes one row into the result.
     + fn step(args: Array[Value]) void !Error
+}
+```
+
+```js
+// Settings for `Connection.backup_to` and `Connection.backup_from`.
++ class BackupOptions {
+    // Attached database name on the destination connection (default `"main"`).
+    + dest_name: String
+    // Maximum number of consecutive busy/locked retries before failing with `busy`. `0` keeps retrying until the backup finishes or hits another error.
+    + max_retries: uint
+    // Optional callback invoked after each successful step with `(remaining_pages, total_pages)`.
+    + on_progress: ?fn(uint, uint)()
+    // How many pages to copy in each step. Stepping in chunks yields locks between steps so concurrent writers can proceed; `0` copies every page in a single step.
+    + pages_per_step: uint
+    // How long to sleep (in milliseconds) after a `SQLITE_BUSY` or `SQLITE_LOCKED` step before retrying.
+    + sleep_ms: uint
+    // Attached database name on the source connection (default `"main"`).
+    + source_name: String
+}
+```
+
+```js
+// A handle for streaming reads and in-place writes on a single BLOB column without loading the entire payload into memory.
++ class Blob {
+    ~ closed: bool
+
+    // Closes the blob handle. Safe to call more than once.
+    + fn close() void
+    // Reads the entire BLOB into a new `String`.
+    + fn read_all() String !Error
+    // Reads up to `out.length` bytes starting at `offset` directly into `out`, returning the number of bytes read (0 when `offset` is at or past the end of the BLOB).
+    + fn read_into(offset: uint, out: local mut &[u8]) uint !Error
+    // Retargets this blob handle to another row in the same table and column without reopening.
+    + fn reopen(rowid: int) void !Error
+    // Returns the size of the BLOB in bytes, or 0 when closed.
+    + fn size() uint
+    // Writes `data` into the BLOB starting at `offset`. The blob must have been opened with `writable: true`, and `offset + data.length` must not exceed `size()`.
+    + fn write_at(offset: uint, data: local &[u8]) void !Error
 }
 ```
 
@@ -83,8 +125,10 @@ Namespaces: [main](#main)
     // How many statements were prepared on this connection. A query that hits the cache does not raise it, so this tells whether the cache is doing its work.
     ~+ statements_prepared: uint
 
+    // Copies the database file at `path` into this connection, replacing its contents.
+    + fn backup_from(path: String, options: BackupOptions (.{})) void !Error
     // Copies the whole database into a file, while other connections keep using it.
-    + fn backup_to(path: String) void !Error
+    + fn backup_to(path: String, options: BackupOptions (.{})) void !Error
     // Starts a transaction.
     + fn begin(immediate: bool (false)) void !Error
     // Binds a value to the `:name` placeholder of the next query.
@@ -92,15 +136,23 @@ Namespaces: [main](#main)
     // Binds a value to the next `?` placeholder of the next query.
     + fn bindv(value: $T) void
     // Copies the pages of the WAL into the database file, as a commit does on its own every 1000 pages unless `set_wal_autocheckpoint` changed that.
-    + fn checkpoint(mode: Checkpoint (Checkpoint.passive)) CheckpointResult !Error
+    + fn checkpoint(mode: Checkpoint (Checkpoint.passive), db_name: ?String (null)) CheckpointResult !Error
     // Removes the values bound with `bind` and `bindv`.
     + fn clear_binds() void
-    // Closes the connection and releases every prepared statement. Further calls throw `closed`.
+    // Releases every cached prepared statement on this connection.
+    + fn clear_statement_cache() void
+    // Closes the connection and releases every prepared statement and open blob handle. Further calls throw `closed`.
     + fn close() void
     // Returns column `index` as a bool, like `Value.to_bool`.
     + fn col_bool(index: uint) bool
+    // Like `col_bool`, but null for NULL.
+    + fn col_bool_or_null(index: uint) ?bool
+    // Appends the bytes of column `index` (text, blob, or formatted number) into `out` and returns the number of bytes written. NULL writes 0 bytes.
+    + fn col_bytes_into(index: uint, out: ByteBuffer) uint
     // Returns the number of columns of the current result.
     + fn col_count() uint
+    // Returns the declared SQL type of column `index` (e.g. `"INTEGER"`, `"TEXT"`), or `""` for expressions, finished queries, or out-of-range columns.
+    + fn col_decltype(index: uint) String
     // Returns column `index` as a float; text is parsed, NULL is 0.
     + fn col_float(index: uint) float
     // Like `col_float`, but null for NULL.
@@ -121,18 +173,26 @@ Namespaces: [main](#main)
     + fn col_string_or_null(index: uint) ?String
     // Returns the kind of value in column `index` of the current row; `null` when there is no row or no such column.
     + fn col_type(index: uint) TYPE
+    // Returns column `index` as an unsigned integer; negative values and NULL become 0.
+    + fn col_uint(index: uint) uint
+    // Like `col_uint`, but null for NULL.
+    + fn col_uint_or_null(index: uint) ?uint
     // Returns column `index` as a `Value`, as `fetch_row` would put it in the map.
     + fn col_value(index: uint) Value
-    // Returns the bytes of column `index`, text or blob, without allocating; numbers come as text and NULL as empty. The view is valid until the next row is read.
+    // Returns a zero-copy byte view of column `index`, text or blob, without allocating; numbers are formatted into scratch storage and NULL returns an empty slice.
     + fn col_view(index: uint) &[u8]
     // Commits the open transaction.
     + fn commit() void !Error
     // Registers an aggregate function, which SQL can use like `count` or `sum`.
-    + fn create_aggregate(name: String, arg_count: int, new_state: fn()(Aggregate), deterministic: bool (false)) void !Error
+    + fn create_aggregate(name: String, arg_count: int, new_state: fn()(Aggregate), deterministic: bool (false), direct_only: bool (false)) void !Error
     // Registers a collation: a way of ordering text, used with `COLLATE` and by an index.
     + fn create_collation(name: String, compare: fn(String, String)(int)) void !Error
+    // Registers a zero-copy collation that receives direct byte slices over SQLite's UTF-8 text without allocating `String` copies on every comparison.
+    + fn create_collation_bytes(name: String, compare: fn(local &[u8], local &[u8])(int)) void !Error
     // Registers a function that SQL on this connection can call.
-    + fn create_function(name: String, arg_count: int, handler: fn(Array[Value])(Value !Error), deterministic: bool (false)) void !Error
+    + fn create_function(name: String, arg_count: int, handler: fn(Array[Value])(Value !Error), deterministic: bool (false), direct_only: bool (false)) void !Error
+    // Returns the file path of the database named `name` (default `"main"`), or `""` when the connection is closed, in-memory, temporary, or has no database with that name.
+    + fn db_filename(name: String ("main")) String
     // Runs one or more statements and reads no rows, for schema changes and scripts.
     + fn exec(sql: String) void !Error
     // Returns every row that is left.
@@ -145,24 +205,36 @@ Namespaces: [main](#main)
     + fn fetch_value() Value !Error
     // Ends the running query: the rows it did not read are dropped and SQLite lets go of the statement, and of the read lock it holds. A query that was read to the end needs no call; this is for stopping early, such as after the first row.
     + fn finish() void
+    // Returns the current value of the SQLite run-time `limit` on this connection.
+    + fn get_limit(limit: Limit) int !Error
     // Returns the value of `PRAGMA name`, or "" when it has none.
     + fn get_pragma(name: String) String !Error
     // The `sqlite3*` of the connection, for calling a SQLite function this package does not wrap. Unsafe: it is invalid once the connection is closed, and it belongs to the thread of the connection like the connection itself.
     + fn handle() ptr
     // Returns whether a transaction is open.
     + fn in_transaction() bool
-    // Stops the query that is running on this connection from another thread.
+    // Stops the query that is running on this connection.
     + fn interrupt() void
+    // Returns a thread-safe `InterruptHandle` that can cancel a running query on this connection from another thread.
+    + fn interrupt_handle() InterruptHandle
     // Returns whether the database can only be read.
     + fn is_read_only() bool
     // Moves to the next row without building a map, and returns false when there is none left. Its columns are read with the `col_*` methods by index, from 0.
     + fn next_row() bool !Error
+    // Opens a BLOB column on row `rowid` for incremental streaming I/O without loading the entire value into memory.
+    + fn open_blob(table: String, column: String, rowid: int, writable: bool (false), db_name: String ("main")) Blob !Error
     // Prepares a statement to run many times, with other values each time.
     + fn prepare(sql: String) Statement !Error
+    // Registers a progress callback invoked roughly every `steps` SQLite virtual machine instructions while a statement runs.
+    + fn progress_handler(steps: uint, handler: ?fn()(bool)) void !Error
     // Runs one statement. Rows, if any, are read with `fetch_row`, `fetch_one`, `fetch_all` or `fetch_value`.
     + fn query(sql: String, binds: ?Map[?Value] (null)) void !Error
     // Forgets a savepoint, keeping everything that was done since.
     + fn release(name: String) void !Error
+    // Removes an aggregate function that was registered with `create_aggregate`.
+    + fn remove_aggregate(name: String, arg_count: int) void !Error
+    // Removes a collation that was registered with `create_collation` or `create_collation_bytes`.
+    + fn remove_collation(name: String) void !Error
     // Removes a function that was registered with `create_function`.
     + fn remove_function(name: String, arg_count: int) void !Error
     // Removes the hook set with `wal_hook`. The automatic checkpoint stays off until `set_wal_autocheckpoint` turns it on again.
@@ -171,20 +243,30 @@ Namespaces: [main](#main)
     + fn rollback() void !Error
     // Rolls back to a savepoint, keeping the transaction itself open.
     + fn rollback_to(name: String) void !Error
-    // Runs a statement that reads no rows, such as an `INSERT`, and returns how many rows it changed.
+    // Runs a statement that reads no rows, such as an `INSERT`, stepping through any produced rows (such as `RETURNING`), and returns how many rows it changed.
     + fn run(sql: String, binds: ?Map[?Value] (null)) uint !Error
     // Names a point inside a transaction that can be rolled back to on its own.
     + fn savepoint(name: String) void !Error
     // Runs a statement and returns the rows it answered with, in one call.
     + fn select(sql: String, binds: ?Map[?Value] (null)) Array[Map[Value]] !Error
+    // Sets how long statements wait for another connection to release a lock, in milliseconds, before throwing `busy`. Setting 0 disables waiting.
+    + fn set_busy_timeout(ms: uint) void !Error
+    // Sets the SQLite run-time `limit` on this connection to `value` and returns its previous value.
+    + fn set_limit(limit: Limit, value: uint) int !Error
     // Runs `PRAGMA name = value`, for a setting this package has no option for.
     + fn set_pragma(name: String, value: String) void !Error
     // Sets after how many pages in the WAL a commit checkpoints it; 0 turns the automatic checkpoint off, so that only `checkpoint` does it. SQLite's default is 1000.
     + fn set_wal_autocheckpoint(pages: uint) void !Error
+    // Returns the total number of rows inserted, updated or deleted since this connection was opened.
+    + fn total_changes() uint
+    // Runs `body` inside a transaction, committing on success and rolling back automatically if `body` or `commit` throws an error.
+    + fn transaction(body: fn()(!Error), immediate: bool (false)) void !Error
     // Runs a statement that answers with one value, and returns it.
     + fn value(sql: String, binds: ?Map[?Value] (null)) Value !Error
     // Calls `handler` after every commit to the WAL, with the number of pages the WAL then holds. That is the moment to tell a checkpoint thread that the WAL grew past a limit.
     + fn wal_hook(handler: fn(uint)()) void !Error
+    // Runs `body` inside a named savepoint, releasing it on success and rolling back to and releasing it automatically if `body` throws an error.
+    + fn with_savepoint(name: String, body: fn()(!Error)) void !Error
 }
 ```
 
@@ -209,6 +291,16 @@ Namespaces: [main](#main)
 ```
 
 ```js
+// A thread-safe handle for cancelling a running query on a `Connection` from another thread.
++ class InterruptHandle {
+    // Interrupts any query currently running on the connection. Safe to call from any thread; does nothing if the connection is already closed.
+    + fn interrupt() void
+    // Returns whether the underlying connection has been closed.
+    + fn is_closed() bool
+}
+```
+
+```js
 // The settings a database is opened with.
 + class OpenOptions {
     // How long a statement waits for another connection to let go of the database, in milliseconds, before it throws `busy`.
@@ -217,10 +309,12 @@ Namespaces: [main](#main)
     + create: bool
     // Whether foreign keys are enforced. SQLite leaves them off; this package turns them on, since a foreign key that is not enforced is usually a surprise.
     + foreign_keys: bool
-    // The journal mode to set. Left alone for a database in memory.
+    // The journal mode to set. Left alone for a database in memory or opened read-only.
     + journal: Journal
     // Opens the database for reading only. Writing then throws `readonly`.
     + read_only: bool
+    // The `PRAGMA synchronous` level to set. Left alone for a database in memory, opened read-only, or when set to `Synchronous.keep`.
+    + synchronous: Synchronous
     // Whether the path may be a `file:` URI with settings of its own.
     + uri: bool
     // After how many pages in the WAL a commit checkpoints it, see `Connection.set_wal_autocheckpoint`; 0 turns that off. Null keeps SQLite's 1000.
@@ -238,25 +332,47 @@ Namespaces: [main](#main)
     + fn bind(index: uint, value: $T) void
     // Binds bytes as a blob to placeholder `index`, see `bind`.
     + fn bind_blob(index: uint, data: String) void
+    // Binds a byte slice as a blob to placeholder `index` without allocating a `String`.
+    + fn bind_blob_bytes(index: uint, data: local &[u8]) void
     // Binds a float to placeholder `index`, see `bind`.
     + fn bind_float(index: uint, value: float) void
+    // Returns the 1-based parameter index for placeholder `name` (either bare `"id"` or prefixed `":id"`, `"@id"`, `"$id"`). Throws `LookupError.missing` when not found.
+    + fn bind_index(name: String) uint !LookupError
     // Binds an integer to placeholder `index`, see `bind`.
     + fn bind_int(index: uint, value: int) void
+    // Binds `value` to the named placeholder `name` (bare `"id"` or prefixed `":id"`, `"@id"`, `"$id"`). Throws `closed` if the statement or connection is closed, or `syntax` if no placeholder has that name.
+    + fn bind_named(name: String, value: $T) void !Error
     // Binds NULL to placeholder `index`, see `bind`.
     + fn bind_null(index: uint) void
     // Binds text to placeholder `index`, see `bind`.
     + fn bind_text(index: uint, text: String) void
+    // Binds UTF-8 text from a byte slice to placeholder `index` without allocating a `String`.
+    + fn bind_text_bytes(index: uint, text: local &[u8]) void
     // Binds a `Value` to placeholder `index`, see `bind`.
     + fn bind_value(index: uint, value: Value) void
+    // Resets every bound parameter on this statement back to NULL.
+    + fn clear_binds() void
     // Releases the statement. Running it afterwards throws `closed`.
     + fn close() void
+    // Returns the number of result columns produced by this statement.
+    + fn column_count() uint
+    // Returns the declared SQL type of result column `index` (e.g. `"INTEGER"`, `"TEXT"`), or `""` for expressions and out-of-range columns.
+    + fn column_decltype(index: uint) String
+    // Returns the name of result column `index` (0-based), or `""` when out of range.
+    + fn column_name(index: uint) String
+    // Returns the SQL of this statement with bound parameter values expanded, or `""` when closed.
+    + fn expanded_sql() String
     // The `sqlite3_stmt*` of the statement, for calling a SQLite function this package does not wrap. Unsafe: it is invalid once the statement is closed, and stepping or resetting it directly confuses the connection.
     + fn handle() ptr
+    // Returns true if the statement makes no direct changes to the database file.
+    + fn is_read_only() bool
+    // Returns the number of bind parameters in this statement.
+    + fn parameter_count() uint
     // Runs the statement with `values` bound to its `:name` placeholders. Rows, if any, are read with `next_row`, `fetch_row`, `fetch_one`, `fetch_all` or `fetch_value` of the connection.
     + fn query(values: ?Map[?Value] (null)) void !Error
     // Stops the statement when it is running, dropping the rows that were not read, so that SQLite lets go of what it holds. Its bound values stay. Running it again resets it as well, so this is only needed to let go early.
     + fn reset() void
-    // Runs the statement and returns how many rows it changed.
+    // Runs the statement, stepping through any produced rows (such as `RETURNING`), and returns how many rows it changed.
     + fn run(values: ?Map[?Value] (null)) uint !Error
     // Runs the statement and returns every row it answered with.
     + fn select(values: ?Map[?Value] (null)) Array[Map[Value]] !Error
@@ -271,6 +387,8 @@ Namespaces: [main](#main)
     // Which of the kinds this value is.
     + type: TYPE
 
+    // Returns a byte slice view of the value without copying for text and blobs; numbers are formatted and NULL returns an empty slice.
+    + fn as_bytes() &[u8]
     // Returns whether the value is a blob.
     + fn is_blob() bool
     // Returns whether the value is NULL.
@@ -281,16 +399,24 @@ Namespaces: [main](#main)
     + static fn of(text: String) Value
     // Returns a blob value; the bytes are stored as they are.
     + static fn of_blob(data: String) Value
+    // Returns a blob value copied from a byte slice.
+    + static fn of_blob_bytes(data: local &[u8]) Value
     // Returns a floating point value.
     + static fn of_float(number: float) Value
     // Returns an integer value.
     + static fn of_int(number: int) Value
-    // Returns the value as a bool: any number other than 0, and the texts `1`, `true`, `t`, `yes` and `on`, are true.
+    // Returns the value as a bool: any number other than 0, and the texts `1`, `true`, `t`, `yes` and `on` (case-insensitive), are true.
     + fn to_bool() bool
+    // Like `to_bool`, but null for NULL.
+    + fn to_bool_or_null() ?bool
     // Returns the value as a float; text is parsed, NULL is 0.
     + fn to_float() float
+    // Like `to_float`, but null for NULL.
+    + fn to_float_or_null() ?float
     // Returns the value as an integer; text is parsed, floats are truncated, NULL is 0.
     + fn to_int() int
+    // Like `to_int`, but null for NULL.
+    + fn to_int_or_null() ?int
     // Parses the value as JSON. Returns json null when the text is not valid JSON.
     + fn to_json() Value
     // Returns the value as text; numbers are formatted, NULL becomes "".
@@ -299,5 +425,7 @@ Namespaces: [main](#main)
     + fn to_string_or_null() ?String
     // Returns the value as an unsigned integer; negative numbers become 0.
     + fn to_uint() uint
+    // Like `to_uint`, but null for NULL.
+    + fn to_uint_or_null() ?uint
 }
 ```

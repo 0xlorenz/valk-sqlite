@@ -29,11 +29,9 @@ class SqlDriver is sql.Driver {
 
     + fn exec(statement: String, args: Array[sql.Value]) uint !sql.Error {
         this.run_statement(statement, args) !>
-        let changed = this.con.affected_rows
-        this.con.stop()
-        return changed
+        this.con.drain() ! throw to_sql_error(E, statement)
+        return this.con.affected_rows
     }
-
 
     + fn query(statement: String, args: Array[sql.Value]) sql.Rows !sql.Error {
         this.run_statement(statement, args) !>
@@ -113,7 +111,7 @@ extend Connection {
         row.clear()
         let columns = this.column_names
         let i: uint = 0
-        while i < statement.column_count {
+        while i < statement.col_count_val {
             let name = columns.get(i) !? i.to(String)
             row.set(name, read_sql_column(statement.stmt, i.to(i32)))
             i++
@@ -149,15 +147,6 @@ fn to_driver_value(value: sql.Value) Value {
     if type == sql.TYPE.float : return Value.of_float(value.float_value)
     if type == sql.TYPE.blob : return Value.of_blob(value.text)
     return Value.of(value.text)
-}
-
-fn to_sql_value(value: Value) sql.Value {
-    let type = value.type
-    if type == TYPE.null : return sql.Value.null()
-    if type == TYPE.int : return sql.Value.of_int(value.int_value)
-    if type == TYPE.float : return sql.Value.of_float(value.float_value)
-    if type == TYPE.blob : return sql.Value.of_blob(value.string_value)
-    return sql.Value.of(value.string_value)
 }
 
 // Maps the errors of this package onto the errors of `sql`.

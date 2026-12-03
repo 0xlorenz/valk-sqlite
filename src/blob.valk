@@ -1,0 +1,138 @@
+// Incremental streaming BLOB I/O (`sqlite3_blob_open` / `read` / `write` / `reopen` / `close`).
+
+/// A handle for streaming reads and in-place writes on a single BLOB column without loading
+/// the entire payload into memory.
+///
+/// Created by `Connection.open_blob`. SQLite cannot resize a BLOB through this interface, so
+/// allocate the desired size first (for example with `zeroblob(:size)`). Call `close()` when
+/// finished; closing the connection or garbage collection also closes the handle.
+///
+/// ```valk
+/// db.run("INSERT INTO files (data) VALUES (zeroblob(:n))", .{ "n" => 1024 * 1024 }) ! panic("%{E.message}")
+/// let blob = db.open_blob("files", "data", db.last_insert_id, true) ! panic("%{E.message}")
+/// defer blob.close()
+/// blob.write_at(0, chunk) ! panic("%{E.message}")
+/// ```
++ class Blob {
+    blob: BLOB
+    con: Connection
+    writable: bool (false)
+    ~ closed: bool (false)
+
+    // Non-copyable native handle
+    fn clone() SELF {
+        return this
+    }
+
+    /// Returns the size of the BLOB in bytes, or 0 when closed.
+    + fn size() uint {
+        @unsafe
+        if this.closed || this.con.closed : return 0
+        let n = sqlite3_blob_bytes(this.blob)
+        return n > 0 ? n.to(uint) : 0
+    }
+
+    /// Reads up to `out.length` bytes starting at `offset` directly into `out`, returning the
+    /// number of bytes read (0 when `offset` is at or past the end of the BLOB).
+    + fn read_into(offset: uint, out: local mut &[u8]) uint !Error {
+        @unsafe
+        if this.closed || this.con.closed : throw .closed("The blob is closed", 0, "")
+        if out.length == 0 : return 0
+        let total = this.size()
+        if offset >= total : return 0
+        let remain = total - offset
+        let to_read = out.length < remain ? out.length : remain
+        if offset > i32.$max.to(uint) || to_read > i32.$max.to(uint) {
+            throw .error("Blob read offset or length exceeds SQLite limit", SQLITE_TOOBIG, "")
+        }
+        let code = sqlite3_blob_read(this.blob, out.data.@cast(ptr), to_read.to(i32), offset.to(i32))
+        if code != SQLITE_OK : this.con.fail(code, "BLOB READ")
+        return to_read
+    }
+
+    /// Reads the entire BLOB into a new `String`.
+    + fn read_all() String !Error {
+        if this.closed || this.con.closed : throw .closed("The blob is closed", 0, "")
+        let total = this.size()
+        if total == 0 : return ""
+        if total > i32.$max.to(uint) {
+            throw .error("Blob size exceeds SQLite limit", SQLITE_TOOBIG, "")
+        }
+        let buf = ByteBuffer.new(total)
+        let view = buf.view_spare(total)
+        let n = this.read_into(0, view) !>
+        buf.skip(n)
+        return buf.into_string()
+    }
+
+    /// Writes `data` into the BLOB starting at `offset`. The blob must have been opened with
+    /// `writable: true`, and `offset + data.length` must not exceed `size()`.
+    + fn write_at(offset: uint, data: local &[u8]) !Error {
+        @unsafe
+        if this.closed || this.con.closed : throw .closed("The blob is closed", 0, "")
+        if !this.writable : throw .readonly("The blob was opened read-only", SQLITE_READONLY, "")
+        if data.length == 0 : return
+        let end = offset.checked_add(data.length) ! throw .error("Blob write out of bounds", SQLITE_ERROR, "")
+        if end > this.size() {
+            throw .error("Blob write exceeds blob size", SQLITE_ERROR, "")
+        }
+        if offset > i32.$max.to(uint) || data.length > i32.$max.to(uint) {
+            throw .error("Blob write offset or length exceeds SQLite limit", SQLITE_TOOBIG, "")
+        }
+        let code = sqlite3_blob_write(this.blob, data.data.@cast(ptr), data.length.to(i32), offset.to(i32))
+        if code != SQLITE_OK : this.con.fail(code, "BLOB WRITE")
+    }
+
+    /// Retargets this blob handle to another row in the same table and column without reopening.
+    + fn reopen(rowid: int) !Error {
+        @unsafe
+        if this.closed || this.con.closed : throw .closed("The blob is closed", 0, "")
+        let code = sqlite3_blob_reopen(this.blob, rowid.to(i64))
+        if code != SQLITE_OK : this.con.fail(code, "BLOB REOPEN")
+    }
+
+    /// Closes the blob handle. Safe to call more than once.
+    + fn close() {
+        this.close_handle()
+    }
+
+    fn close_handle() {
+        @unsafe
+        if this.closed : return
+        this.closed = true
+        sqlite3_blob_close(this.blob)
+    }
+
+    fn gc_free() {
+        @unsafe
+        if this.closed : return
+        this.closed = true
+        sqlite3_blob_close(this.blob)
+    }
+}
+
+extend Connection {
+
+    /// Opens a BLOB column on row `rowid` for incremental streaming I/O without loading the
+    /// entire value into memory.
+    ///
+    /// Pass `writable: true` to allow `Blob.write_at`. `db_name` defaults to `"main"`.
+    + fn open_blob(table: String, column: String, rowid: int, writable: bool (false), db_name: String ("main")) Blob !Error {
+        @unsafe
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let handle: ?BLOB = null
+        let flags: i32 = writable ? 1 : 0
+        let code = sqlite3_blob_open(this.db, db_name.data_cstring, table.data_cstring, column.data_cstring, rowid.to(i64), flags, @ref(handle))
+        if code != SQLITE_OK || !isset(handle) {
+            if isset(handle) : sqlite3_blob_close(handle)
+            this.fail(code == SQLITE_OK ? SQLITE_ERROR : code, "BLOB OPEN " + table + "." + column)
+        }
+        let blob = Blob {
+            blob: handle
+            con: this
+            writable: writable
+        }
+        this.track_blob(blob)
+        return blob
+    }
+}

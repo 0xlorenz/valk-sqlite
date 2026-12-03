@@ -39,6 +39,9 @@ jobs:
       - name: Install the packages this one depends on
         run: vman install
 
+      - name: Lint the sources
+        run: make lint
+
       - name: Run the tests
         run: make test
 

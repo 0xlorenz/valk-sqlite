@@ -4,7 +4,7 @@
 A SQLite client for [Valk](https://valk-lang.dev). It binds the SQLite C library, so the
 database runs inside your program: no server, no port, no credentials, one file.
 
-Requires Valk 0.9.1 or newer, and SQLite 3.24 or newer on the system:
+Requires Valk 0.10.0 or newer, and SQLite 3.24 or newer on the system:
 
 | system | install |
 | --- | --- |
@@ -85,9 +85,11 @@ while db.next_row() ! panic("%{E.message}") {
 }
 ```
 
-There are `col_int`, `col_float`, `col_bool`, `col_string`, their `_or_null` versions, `col_view`
-for text and blobs, `col_value`, `col_type` and `col_is_null`; `col_count`, `col_name` and
-`col_index` describe the columns.
+There are `col_int`, `col_uint`, `col_float`, `col_bool`, `col_string`, their `_or_null` versions,
+`col_view` (direct zero-copy slice for text and blobs; multiple views from the same row stay valid
+together until the next row), `col_bytes_into` (appends into a reusable `ByteBuffer`), `col_value`,
+`col_type` and `col_is_null`; `col_count`, `col_name`, `col_index` and `col_decltype` describe the
+columns.
 
 A query that is read to the end lets go of its statement by itself. To stop early, such as
 after the first row, call `finish`; otherwise the statement keeps its read lock, which in WAL
@@ -108,15 +110,18 @@ declares, so `Value.type` says what came back and the `to_*` methods convert:
 value.is_null()             // the column was NULL
 value.to_string()           // the bytes; numbers are formatted
 value.to_string_or_null()   // null for NULL, to tell it apart from an empty string
-value.to_int()              // text is parsed, floats are truncated
-value.to_float()
-value.to_bool()             // SQLite has no bool: 1 and 0, or the texts true/false/yes/on
+value.as_bytes()            // zero-copy &[u8] view for text and blobs
+value.to_int()              // text is parsed, floats are truncated (also to_int_or_null)
+value.to_uint()             // negative values become 0 (also to_uint_or_null)
+value.to_float()            // also to_float_or_null
+value.to_bool()             // 1 and 0, or true/false/yes/on/t (case-insensitive; also to_bool_or_null)
 value.to_json()             // parsed as JSON
 value.is_blob()
 ```
 
 Binding goes the other way by itself: integers, floats, bools, text, `json.Value` and their
-nullable versions all convert. Blobs are explicit, since text and bytes are both a `String`:
+nullable versions all convert. Blobs are explicit, since text and bytes are both a `String`
+(use `Value.of_blob_bytes` when starting from a `&[u8]` slice):
 
 ```rust
 db.run("INSERT INTO files (name, data) VALUES (:name, :data)", .{
@@ -145,17 +150,20 @@ once. There is no list expansion: a `IN (...)` needs one placeholder per value, 
 
 ## Transactions
 
+`transaction` commits when the closure succeeds and rolls back automatically on any thrown error:
+
 ```rust
-db.begin() ! panic("%{E.message}")
-db.run("UPDATE accounts SET balance = balance - 10 WHERE id = 1") ! { db.rollback() _ panic("%{E.message}") }
-db.run("UPDATE accounts SET balance = balance + 10 WHERE id = 2") ! { db.rollback() _ panic("%{E.message}") }
-db.commit() ! panic("%{E.message}")
+db.transaction(fn() !sqlite.Error {
+    db.run("UPDATE accounts SET balance = balance - 10 WHERE id = 1") !>
+    db.run("UPDATE accounts SET balance = balance + 10 WHERE id = 2") !>
+}, true) ! panic("%{E.message}")
 ```
 
-`begin(true)` takes the write lock at once, which is what a transaction that reads a value and
-then writes it back needs: without it two such transactions can both read, and the second one
-to write is thrown out with `busy`. `savepoint`, `rollback_to` and `release` roll back a part
-of a transaction.
+`begin`, `commit` and `rollback` are also available directly when you prefer manual control.
+Passing `immediate: true` takes the write lock at once, which is what a transaction that reads a
+value and then writes it back needs: without it two such transactions can both read, and the
+second one to write is thrown out with `busy`. `with_savepoint` (and manual `savepoint`,
+`rollback_to` and `release`) roll back a part of a transaction.
 
 Many writes belong in one transaction. SQLite commits each statement on its own otherwise,
 which means a disk flush per row.
@@ -164,18 +172,49 @@ which means a disk flush per row.
 
 ```rust
 let db = sqlite.open("app.db", .{
-    read_only: false            // writing then throws `readonly`
-    create: true                // create the file when it does not exist
-    busy_timeout_ms: 5000       // how long to wait for another connection before `busy`
-    foreign_keys: true          // enforced; SQLite itself leaves them off
-    journal: sqlite.Journal.wal // readers and one writer at the same time
+    read_only: false                    // writing then throws `readonly`
+    create: true                        // create the file when it does not exist
+    busy_timeout_ms: 5000               // how long to wait for another connection before `busy`
+    foreign_keys: true                  // enforced; SQLite itself leaves them off
+    journal: sqlite.Journal.wal         // readers and one writer at the same time
+    synchronous: sqlite.Synchronous.normal // standard WAL companion; default is `keep`
 }) ! panic("%{E.message}")
 
 let memory = sqlite.open_memory() ! panic("%{E.message}")   // gone when the connection closes
 ```
 
 The defaults are what a program that serves requests wants: WAL, foreign keys on, and a wait
-rather than an immediate `busy`.
+rather than an immediate `busy`. `journal` and `synchronous` are left alone for in-memory
+databases (including URI databases with `mode=memory`) and read-only connections.
+
+`db.set_busy_timeout(ms)`, `db.total_changes()`, `db.db_filename()`, `db.get_pragma(name)` and
+`db.set_pragma(name, value)` inspect or adjust an open connection.
+
+## Cancellation, timeouts, and limits
+
+To cancel a running query safely from another thread, obtain an atomic `InterruptHandle` before
+handing it across threads (it synchronizes with `db.close()` so concurrent close and interrupt are
+always memory-safe):
+
+```rust
+let cancel: atomic sqlite.InterruptHandle = db.interrupt_handle()
+// From another thread:
+cancel.interrupt()   // running query throws Error.interrupted
+```
+
+On the same thread, `progress_handler` checks a callback every N virtual-machine steps (useful for
+per-query deadlines), and `set_limit` / `get_limit` enforce SQLite run-time DoS limits
+(`Limit.sql_length`, `Limit.length`, `Limit.expr_depth`, `Limit.variable_number`, etc.):
+
+```rust
+db.set_limit(sqlite.Limit.sql_length, 65536) ! panic("%{E.message}")
+db.set_limit(sqlite.Limit.expr_depth, 100) ! panic("%{E.message}")
+
+let deadline = time.mono_ms() + 100
+db.progress_handler(1000, fn() bool {
+    return time.mono_ms() >= deadline
+}) ! panic("%{E.message}")
+```
 
 ## Threads and coroutines
 
@@ -204,10 +243,12 @@ db.create_function("slugify", 1, fn(args: Array[sqlite.Value]) sqlite.Value !sql
 let slug = db.value("SELECT slugify(title) FROM posts WHERE id = :id", .{ "id" => 1 }) ! panic("%{E.message}")
 ```
 
-`arg_count` is how many arguments the function takes, or -1 for any number. The last argument
-says the function is deterministic: the same arguments always give the same answer, which lets
-SQLite use it in an index, as in `CREATE INDEX posts_slug ON posts (slugify(title))`. Leave it
-off for anything that reads a clock or a counter.
+`arg_count` is how many arguments the function takes, or -1 for any number. `deterministic`
+says the same arguments always give the same answer, which lets SQLite use it in an index, as in
+`CREATE INDEX posts_slug ON posts (slugify(title))`. Leave it off for anything that reads a clock
+or a counter. Pass `direct_only: true` to restrict the function to top-level SQL (`SQLITE_DIRECTONLY`,
+blocking it inside triggers, views, and `CHECK` constraints). `remove_function` and
+`remove_aggregate` unregister them and release their callbacks immediately.
 
 An error the handler throws becomes the error of the query. The handler runs while the query
 runs, on the same thread, so it may not use the connection it was registered on.
@@ -248,17 +289,51 @@ db.query("SELECT name FROM users ORDER BY name COLLATE caseless") ! panic("%{E.m
 ```
 
 Unlike SQLite's own `NOCASE`, which only folds ASCII, this one folds whatever `String.lower`
-does. A collation has to be consistent: equal arguments always 0, and the same pair always the
-same answer, or the ordering of a query becomes unpredictable.
+does. For large sorts or indexes where allocating two `String`s per comparison is too expensive,
+use `create_collation_bytes(name, fn(a: local &[u8], b: local &[u8]) int)` for zero-copy
+comparisons, and `remove_collation(name)` to unregister one. A collation has to be consistent:
+equal arguments always 0, and the same pair always the same answer, or the ordering of a query
+becomes unpredictable.
 
 ## Backups
 
 ```rust
 db.backup_to("backup.db") ! panic("%{E.message}")
+
+// Chunked backup with progress reporting
+db.backup_to("backup.db", .{
+    pages_per_step: 100
+    sleep_ms: 25
+    on_progress: fn(remaining: uint, total: uint) {
+        println("copied " + (total - remaining) + "/" + total + " pages")
+    }
+}) ! panic("%{E.message}")
+
+// Restore a backup or load a file database into :memory:
+let mem = sqlite.open_memory() ! panic("%{E.message}")
+mem.backup_from("backup.db") ! panic("%{E.message}")
 ```
 
-This is SQLite's online backup: it can run while other connections write. Copying the file
-with `fs.copy` cannot, and can give a damaged copy.
+This is SQLite's online backup: pages are stepped in chunks with automatic retry on `busy`/`locked`
+so other connections can keep writing. Copying the file with `fs.copy` cannot, and can give a
+damaged copy.
+
+## Streaming BLOB I/O
+
+For large blobs that should not be loaded into memory all at once, `open_blob` wraps SQLite's
+incremental BLOB I/O (`sqlite3_blob_open`):
+
+```rust
+db.run("INSERT INTO files (data) VALUES (zeroblob(:n))", .{ "n" => 1024 * 1024 }) ! panic("%{E.message}")
+let blob = db.open_blob("files", "data", db.last_insert_id, true) ! panic("%{E.message}")
+defer blob.close()
+
+blob.write_at(0, chunk) ! panic("%{E.message}")
+let n = blob.read_into(0, buf.view()) ! panic("%{E.message}")
+```
+
+`Blob.reopen(rowid)` retargets the handle to another row without reopening, and `Blob.read_all()`
+reads the whole blob when convenient.
 
 ## WAL checkpoints
 
@@ -279,10 +354,10 @@ let result = checkpointer.checkpoint(sqlite.Checkpoint.passive) ! panic("%{E.mes
 ```
 
 `checkpoint` takes `passive` (the default; never waits), `full`, `restart` or `truncate` (also
-empties the `-wal` file), and returns the pages in the WAL, the pages copied and whether it
-gave up waiting (`busy`). The hook runs inside every commit, on the thread of the connection,
-and may not use the connection. Setting a hook turns the automatic checkpoint off;
-`set_wal_autocheckpoint(pages)` sets it again, replacing the hook.
+empties the `-wal` file), plus an optional `db_name` for an attached database, and returns the
+pages in the WAL, the pages copied and whether it gave up waiting (`busy`). The hook runs inside
+every commit, on the thread of the connection, and may not use the connection. Setting a hook turns
+the automatic checkpoint off; `set_wal_autocheckpoint(pages)` sets it again, replacing the hook.
 
 ## Raw handles
 
@@ -343,15 +418,20 @@ placeholder needs one. `close` releases the statement, and closing the connectio
 `statement.reset()` stops a statement that is in the middle of its rows, like `db.finish()`;
 its bound values stay, and it runs again from the start.
 
-Values can also be bound by position, counted from 1, which takes no map and fills `?` too. A value
-stays bound across runs until it is bound again:
+Values can also be bound by position (counted from 1) or by name with `bind_named`, which takes no
+map and fills `?` too. Use `bind_text_bytes` and `bind_blob_bytes` to bind `local &[u8]` slices
+without allocating a `String`. A value stays bound across runs until it is bound again or
+`clear_binds()` resets every parameter to NULL:
 
 ```rust
 let find = db.prepare("SELECT id, name, email FROM users WHERE age > ? AND city = ?") ! panic("%{E.message}")
-find.bind(1, 18)              // or bind_int, bind_float, bind_text, bind_blob, bind_null
-find.bind(2, city)
+find.bind(1, 18)                    // or bind_int, bind_float, bind_text, bind_text_bytes, bind_blob, bind_blob_bytes, bind_null
+find.bind_text_bytes(2, city_bytes) // zero-copy from a ByteBuffer or &[u8] slice
 find.query() ! panic("%{E.message}")
 ```
+
+Statements also expose `bind_index(name)`, `parameter_count()`, `column_count()`,
+`column_name(index)`, `column_decltype(index)`, `is_read_only()`, and `expanded_sql()`.
 
 On an in-memory database (`bench/`), 50,000 runs of each:
 
@@ -374,9 +454,10 @@ Bytes are what the program allocated per row. The map rows of the 50-row select 
 ## Statement cache
 
 A query is prepared once and kept, so running it again with other values skips the parsing.
-The cache holds 64 statements per connection; `db.statement_cache_size` changes that and
-`db.statements_prepared` says how many statements were prepared, to check that the cache is
-doing its work.
+The cache holds 64 statements per connection; `db.statement_cache_size` changes that (0 disables
+caching and finalizes each statement as soon as its query finishes), `db.clear_statement_cache()`
+releases all cached statements immediately, and `db.statements_prepared` says how many statements
+were prepared, to check that the cache is doing its work.
 
 ## With valk-sql
 

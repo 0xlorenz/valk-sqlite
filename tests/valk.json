@@ -5,7 +5,7 @@
             "src": "../"
         },
         "sql": {
-            "src": "../vendor/github-0xlorenz-valk-sql/0.5.0"
+            "src": "../vendor/github-0xlorenz-valk-sql/0.5.1"
         }
     }
 }

@@ -19,6 +19,27 @@ extend Connection {
         this.exec("ROLLBACK") !>
     }
 
+    /// Runs `body` inside a transaction, committing on success and rolling back automatically if
+    /// `body` or `commit` throws an error.
+    ///
+    /// ```valk
+    /// db.transaction(fn() !sqlite.Error {
+    ///     db.run("UPDATE accounts SET balance = balance - 10 WHERE id = 1") !>
+    ///     db.run("UPDATE accounts SET balance = balance + 10 WHERE id = 2") !>
+    /// }, true) ! panic("%{E.message}")
+    /// ```
+    + fn transaction(body: fn()(!Error), immediate: bool (false)) !Error {
+        this.begin(immediate) !>
+        body() ! {
+            if this.in_transaction() : this.rollback() _
+            throw E
+        }
+        this.commit() ! {
+            if this.in_transaction() : this.rollback() _
+            throw E
+        }
+    }
+
     /// Names a point inside a transaction that can be rolled back to on its own.
     + fn savepoint(name: String) !Error {
         this.exec("SAVEPOINT " + quote_name(name)) !>
@@ -30,6 +51,18 @@ extend Connection {
     /// Forgets a savepoint, keeping everything that was done since.
     + fn release(name: String) !Error {
         this.exec("RELEASE " + quote_name(name)) !>
+    }
+
+    /// Runs `body` inside a named savepoint, releasing it on success and rolling back to and
+    /// releasing it automatically if `body` throws an error.
+    + fn with_savepoint(name: String, body: fn()(!Error)) !Error {
+        this.savepoint(name) !>
+        body() ! {
+            this.rollback_to(name) _
+            this.release(name) _
+            throw E
+        }
+        this.release(name) !>
     }
 }
 

@@ -40,6 +40,9 @@ extend Connection {
     /// Copies the pages of the WAL into the database file, as a commit does on its own every
     /// 1000 pages unless `set_wal_autocheckpoint` changed that.
     ///
+    /// Pass `db_name` to checkpoint a specific attached database (e.g. `"main"` or an attached
+    /// schema name); `null` checkpoints all attached databases.
+    ///
     /// A program that writes a lot can turn the automatic checkpoint off on its writers and run
     /// this from a connection of its own on another thread, so that no commit has to wait for
     /// one. Any running query on this connection is ended first.
@@ -47,13 +50,14 @@ extend Connection {
     /// ```valk
     /// let result = db.checkpoint(sqlite.Checkpoint.truncate) ! panic("%{E.message}")
     /// ```
-    + fn checkpoint(mode: Checkpoint (Checkpoint.passive)) CheckpointResult !Error {
+    + fn checkpoint(mode: Checkpoint (Checkpoint.passive), db_name: ?String (null)) CheckpointResult !Error {
         @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
         this.stop()
         let log: i32 = 0
         let done: i32 = 0
-        let code = sqlite3_wal_checkpoint_v2(this.db, null, checkpoint_mode(mode), @ref(log), @ref(done))
+        let name: ?cstring = isset(db_name) ? db_name.data_cstring : null
+        let code = sqlite3_wal_checkpoint_v2(this.db, name, checkpoint_mode(mode), @ref(log), @ref(done))
         let busy = (code & 0xff) == SQLITE_BUSY
         if code != SQLITE_OK && !busy : this.fail(code, "PRAGMA wal_checkpoint")
         // Both are -1 when the database is not in WAL mode
@@ -73,7 +77,7 @@ extend Connection {
         @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
         this.release_wal_hook()
-        let code = sqlite3_wal_autocheckpoint(this.db, pages.to(i32))
+        let code = sqlite3_wal_autocheckpoint(this.db, clamp_i32(pages))
         if code != SQLITE_OK : this.fail(code, "PRAGMA wal_autocheckpoint")
     }
 

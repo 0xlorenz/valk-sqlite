@@ -76,3 +76,33 @@
         return this.message
     }
 }
+
+fn fail_db(db: DB, code: i32, sql: String) !Error $throw {
+    @unsafe
+    let message: String = sqlite3_errmsg(db)
+    throw_code(code, message, sql)
+}
+
+fn throw_code(code: i32, message: String, sql: String) !Error $throw {
+    let result = code.to(int)
+    let base = code & 0xff
+    if base == SQLITE_BUSY || base == SQLITE_LOCKED {
+        throw .busy(message, result, sql)
+    }
+    if base == SQLITE_CONSTRAINT {
+        throw .constraint(message, result, sql)
+    }
+    if base == SQLITE_READONLY || base == SQLITE_PERM || base == SQLITE_AUTH {
+        throw .readonly(message, result, sql)
+    }
+    if base == SQLITE_CORRUPT || base == SQLITE_NOTADB {
+        throw .corrupt(message, result, sql)
+    }
+    if base == SQLITE_INTERRUPT {
+        throw .interrupted(message, result, sql)
+    }
+    if base == SQLITE_ERROR || base == SQLITE_RANGE || base == SQLITE_MISMATCH {
+        throw .syntax(message, result, sql)
+    }
+    throw .error(message, result, sql)
+}
