@@ -1,17 +1,17 @@
 {
     "name": "sqlite",
-    "use": "0.10.0",
+    "use": "0.12.0",
     "require": {
         "valk": {
-            "min": "0.10.0"
+            "min": "0.12.0"
         }
     },
     "dependencies": {
         "sql": {
             "src": "github.com/0xlorenz/valk-sql",
             "version": "0.5.x",
-            "current": "0.5.1",
-            "current_hash": "dcd8b9856fbe1838cac029255e0af8d34f42cacf"
+            "current": "0.5.2",
+            "current_hash": "d5ade84b0ce57331abe675ef5b0548fe54bdf23b"
         }
     }
 }
