@@ -94,16 +94,19 @@ test "Reset a prepared statement and run it again" {
 }
 
 test "Raw handles" {
-    @unsafe
     let path = temp_path("handle")
     let db = sqlite.open(path) ! { assert(false) return }
-    let name = sqlite3_db_filename(db.handle(), "main".data_cstring) ?! { assert(false) return }
+    let raw_name: ?cstring = null
+    @unsafe : raw_name = sqlite3_db_filename(db.handle(), "main".data_cstring)
+    let name = raw_name ?? { assert(false) return }
     assert(name.to(String).ends_with("handle.db"))
 
     let read = db.prepare("SELECT 1") ! { assert(false) return }
     let write = db.prepare("CREATE TABLE t (n INTEGER)") ! { assert(false) return }
-    assert(sqlite3_stmt_readonly(read.handle()) == 1)
-    assert(sqlite3_stmt_readonly(write.handle()) == 0)
+    @unsafe {
+        assert(sqlite3_stmt_readonly(read.handle()) == 1)
+        assert(sqlite3_stmt_readonly(write.handle()) == 0)
+    }
     read.close()
     write.close()
     db.close()

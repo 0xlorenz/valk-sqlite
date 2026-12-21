@@ -32,25 +32,26 @@ extend Connection {
     /// db.backup_to("backup-" + time.DateTime.now().format("Y-m-d") + ".db") ! panic("%{E.message}")
     /// ```
     + fn backup_to(path: String, options: BackupOptions (.{})) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
 
-        let target: ?DB = null
-        let flags: i32 = SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-        let code = sqlite3_open_v2(path.data_cstring, @ref(target), flags, null)
-        if !isset(target) : throw .open("Cannot open '" + path + "' to back up into", code.to(int), "")
-        if code != SQLITE_OK {
-            let message: String = sqlite3_errmsg(target)
-            sqlite3_close_v2(target)
-            throw .open("Cannot open '" + path + "' to back up into: " + message, code.to(int), "")
-        }
-        sqlite3_extended_result_codes(target, 1)
+        @unsafe {
+            let target: ?DB = null
+            let flags: i32 = SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+            let code = sqlite3_open_v2(path.data_cstring, @ref(target), flags, null)
+            if !isset(target) : throw .open("Cannot open '" + path + "' to back up into", code.to(int), "")
+            if code != SQLITE_OK {
+                let message: String = sqlite3_errmsg(target)
+                sqlite3_close_v2(target)
+                throw .open("Cannot open '" + path + "' to back up into: " + message, code.to(int), "")
+            }
+            sqlite3_extended_result_codes(target, 1)
 
-        run_backup(target, options.dest_name, this.db, options.source_name, options) ! {
+            run_backup(target, options.dest_name, this.db, options.source_name, options) ! {
+                sqlite3_close_v2(target)
+                throw E
+            }
             sqlite3_close_v2(target)
-            throw E
         }
-        sqlite3_close_v2(target)
     }
 
     /// Copies the database file at `path` into this connection, replacing its contents.
@@ -63,79 +64,81 @@ extend Connection {
     /// mem.backup_from("snapshot.db") ! panic("%{E.message}")
     /// ```
     + fn backup_from(path: String, options: BackupOptions (.{})) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
         this.stop()
 
-        let source: ?DB = null
-        let flags: i32 = SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_READONLY
-        let code = sqlite3_open_v2(path.data_cstring, @ref(source), flags, null)
-        if !isset(source) : throw .open("Cannot open '" + path + "' to restore from", code.to(int), "")
-        if code != SQLITE_OK {
-            let message: String = sqlite3_errmsg(source)
-            sqlite3_close_v2(source)
-            throw .open("Cannot open '" + path + "' to restore from: " + message, code.to(int), "")
-        }
-        sqlite3_extended_result_codes(source, 1)
+        @unsafe {
+            let source: ?DB = null
+            let flags: i32 = SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_READONLY
+            let code = sqlite3_open_v2(path.data_cstring, @ref(source), flags, null)
+            if !isset(source) : throw .open("Cannot open '" + path + "' to restore from", code.to(int), "")
+            if code != SQLITE_OK {
+                let message: String = sqlite3_errmsg(source)
+                sqlite3_close_v2(source)
+                throw .open("Cannot open '" + path + "' to restore from: " + message, code.to(int), "")
+            }
+            sqlite3_extended_result_codes(source, 1)
 
-        run_backup(this.db, options.dest_name, source, options.source_name, options) ! {
+            run_backup(this.db, options.dest_name, source, options.source_name, options) ! {
+                sqlite3_close_v2(source)
+                throw E
+            }
             sqlite3_close_v2(source)
-            throw E
         }
-        sqlite3_close_v2(source)
     }
 }
 
 fn run_backup(dest: DB, dest_name: String, source: DB, source_name: String, options: BackupOptions) !Error {
-    @unsafe
-    let backup = sqlite3_backup_init(dest, dest_name.data_cstring, source, source_name.data_cstring)
-    if !isset(backup) {
-        let code = sqlite3_extended_errcode(dest)
-        let message: String = sqlite3_errmsg(dest)
-        throw_code(code == SQLITE_OK ? SQLITE_ERROR : code, "Cannot start the backup: " + message, "")
-    }
-
-    let step_pages: i32 = options.pages_per_step == 0 ? -1 : clamp_i32(options.pages_per_step)
-    let on_progress = options.on_progress
-    let retries: uint = 0
-
-    while true {
-        let rc = sqlite3_backup_step(backup, step_pages)
-        let base = rc & 0xff
-        if rc == SQLITE_OK {
-            retries = 0
-            if isset(on_progress) {
-                let rem = sqlite3_backup_remaining(backup)
-                let total = sqlite3_backup_pagecount(backup)
-                on_progress(rem > 0 ? rem.to(uint) : 0, total > 0 ? total.to(uint) : 0)
-            }
-            continue
+    @unsafe {
+        let backup = sqlite3_backup_init(dest, dest_name.data_cstring, source, source_name.data_cstring)
+        if !isset(backup) {
+            let code = sqlite3_extended_errcode(dest)
+            let message: String = sqlite3_errmsg(dest)
+            throw_code(code == SQLITE_OK ? SQLITE_ERROR : code, "Cannot start the backup: " + message, "")
         }
-        if base == SQLITE_BUSY || base == SQLITE_LOCKED {
-            retries++
-            if options.max_retries > 0 && retries > options.max_retries {
-                let message: String = sqlite3_errmsg(dest)
-                sqlite3_backup_finish(backup)
-                throw .busy("The backup timed out waiting for the database: " + message, rc.to(int), "")
+
+        let step_pages: i32 = options.pages_per_step == 0 ? -1 : clamp_i32(options.pages_per_step)
+        let on_progress = options.on_progress
+        let retries: uint = 0
+
+        while true {
+            let rc = sqlite3_backup_step(backup, step_pages)
+            let base = rc & 0xff
+            if rc == SQLITE_OK {
+                retries = 0
+                if isset(on_progress) {
+                    let rem = sqlite3_backup_remaining(backup)
+                    let total = sqlite3_backup_pagecount(backup)
+                    on_progress(rem > 0 ? rem.to(uint) : 0, total > 0 ? total.to(uint) : 0)
+                }
+                continue
             }
-            if options.sleep_ms > 0 : time.sleep_ms(options.sleep_ms)
-            continue
-        }
-        if rc == SQLITE_DONE {
-            if isset(on_progress) {
-                let total = sqlite3_backup_pagecount(backup)
-                on_progress(0, total > 0 ? total.to(uint) : 0)
+            if base == SQLITE_BUSY || base == SQLITE_LOCKED {
+                retries++
+                if options.max_retries > 0 && retries > options.max_retries {
+                    let message: String = sqlite3_errmsg(dest)
+                    sqlite3_backup_finish(backup)
+                    throw .busy("The backup timed out waiting for the database: " + message, rc.to(int), "")
+                }
+                if options.sleep_ms > 0 : time.sleep_ms(options.sleep_ms)
+                continue
+            }
+            if rc == SQLITE_DONE {
+                if isset(on_progress) {
+                    let total = sqlite3_backup_pagecount(backup)
+                    on_progress(0, total > 0 ? total.to(uint) : 0)
+                }
+                let finish_rc = sqlite3_backup_finish(backup)
+                if finish_rc != SQLITE_OK {
+                    let message: String = sqlite3_errmsg(dest)
+                    throw_code(finish_rc, "The backup failed: " + message, "")
+                }
+                return
             }
             let finish_rc = sqlite3_backup_finish(backup)
-            if finish_rc != SQLITE_OK {
-                let message: String = sqlite3_errmsg(dest)
-                throw_code(finish_rc, "The backup failed: " + message, "")
-            }
-            return
+            let err_code = finish_rc != SQLITE_OK ? finish_rc : rc
+            let message: String = sqlite3_errmsg(dest)
+            throw_code(err_code, "The backup failed: " + message, "")
         }
-        let finish_rc = sqlite3_backup_finish(backup)
-        let err_code = finish_rc != SQLITE_OK ? finish_rc : rc
-        let message: String = sqlite3_errmsg(dest)
-        throw_code(err_code, "The backup failed: " + message, "")
     }
 }

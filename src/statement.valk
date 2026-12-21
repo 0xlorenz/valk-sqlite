@@ -116,75 +116,70 @@ value STATE_DONE (2)
     }
     /// Binds an integer to placeholder `index`, see `bind`.
     + fn bind_int(index: uint, value: int) {
-        @unsafe
-        let i = this.bind_slot(index) ?! return
-        this.bound(index, sqlite3_bind_int64(this.stmt, i, value.to(i64)))
+        let i = this.bind_slot(index) ?? return
+        @unsafe : this.bound(index, sqlite3_bind_int64(this.stmt, i, value.to(i64)))
     }
     /// Binds a float to placeholder `index`, see `bind`.
     + fn bind_float(index: uint, value: float) {
-        @unsafe
-        let i = this.bind_slot(index) ?! return
-        this.bound(index, sqlite3_bind_double(this.stmt, i, value.to(f64)))
+        let i = this.bind_slot(index) ?? return
+        @unsafe : this.bound(index, sqlite3_bind_double(this.stmt, i, value.to(f64)))
     }
     /// Binds text to placeholder `index`, see `bind`.
     + fn bind_text(index: uint, text: String) {
-        @unsafe
-        let i = this.bind_slot(index) ?! return
+        let i = this.bind_slot(index) ?? return
         let data = text.length > 0 ? text.data : "".data
-        this.bound(index, sqlite3_bind_text64(this.stmt, i, data, text.length.to(u64), sqlite_transient(), 1))
+        @unsafe : this.bound(index, sqlite3_bind_text64(this.stmt, i, data, text.length.to(u64), sqlite_transient(), 1))
     }
     /// Binds UTF-8 text from a byte slice to placeholder `index` without allocating a `String`.
     + fn bind_text_bytes(index: uint, text: local &[u8]) {
-        @unsafe
-        let i = this.bind_slot(index) ?! return
-        let data = text.length > 0 ? text.data.@cast(ptr) : "".data
-        this.bound(index, sqlite3_bind_text64(this.stmt, i, data, text.length.to(u64), sqlite_transient(), 1))
+        let i = this.bind_slot(index) ?? return
+        @unsafe {
+            let data = text.length > 0 ? text.data.@cast(ptr) : "".data
+            this.bound(index, sqlite3_bind_text64(this.stmt, i, data, text.length.to(u64), sqlite_transient(), 1))
+        }
     }
     /// Binds bytes as a blob to placeholder `index`, see `bind`.
     + fn bind_blob(index: uint, data: String) {
-        @unsafe
-        let i = this.bind_slot(index) ?! return
+        let i = this.bind_slot(index) ?? return
         let raw = data.length > 0 ? data.data : "".data
-        this.bound(index, sqlite3_bind_blob64(this.stmt, i, raw, data.length.to(u64), sqlite_transient()))
+        @unsafe : this.bound(index, sqlite3_bind_blob64(this.stmt, i, raw, data.length.to(u64), sqlite_transient()))
     }
     /// Binds a byte slice as a blob to placeholder `index` without allocating a `String`.
     + fn bind_blob_bytes(index: uint, data: local &[u8]) {
-        @unsafe
-        let i = this.bind_slot(index) ?! return
-        let raw = data.length > 0 ? data.data.@cast(ptr) : "".data
-        this.bound(index, sqlite3_bind_blob64(this.stmt, i, raw, data.length.to(u64), sqlite_transient()))
+        let i = this.bind_slot(index) ?? return
+        @unsafe {
+            let raw = data.length > 0 ? data.data.@cast(ptr) : "".data
+            this.bound(index, sqlite3_bind_blob64(this.stmt, i, raw, data.length.to(u64), sqlite_transient()))
+        }
     }
     /// Binds NULL to placeholder `index`, see `bind`.
     + fn bind_null(index: uint) {
-        @unsafe
-        let i = this.bind_slot(index) ?! return
-        this.bound(index, sqlite3_bind_null(this.stmt, i))
+        let i = this.bind_slot(index) ?? return
+        @unsafe : this.bound(index, sqlite3_bind_null(this.stmt, i))
     }
     /// Binds a `Value` to placeholder `index`, see `bind`.
     + fn bind_value(index: uint, value: Value) {
-        @unsafe
-        let i = this.bind_slot(index) ?! return
-        this.bound(index, bind_code(this.stmt, i, value))
+        let i = this.bind_slot(index) ?? return
+        @unsafe : this.bound(index, bind_code(this.stmt, i, value))
     }
 
     /// Resets every bound parameter on this statement back to NULL.
     + fn clear_binds() {
-        @unsafe
         if this.finalized || this.con.closed : return
         let current = this.con.current
         if isset(current) && current == this : this.con.stop()
-        sqlite3_clear_bindings(this.stmt)
+        @unsafe : sqlite3_clear_bindings(this.stmt)
         this.bind_code = SQLITE_OK
     }
 
     /// Returns the 1-based parameter index for placeholder `name` (either bare `"id"` or
     /// prefixed `":id"`, `"@id"`, `"$id"`). Throws `LookupError.missing` when not found.
     + fn bind_index(name: String) uint !LookupError {
-        @unsafe
         if this.finalized || this.con.closed || name.length == 0 : throw .missing
         let first = name[0]
         if first == ':' || first == '@' || first == '$' || first == '?' {
-            let idx = sqlite3_bind_parameter_index(this.stmt, name.data_cstring)
+            let idx: i32 = 0
+            @unsafe : idx = sqlite3_bind_parameter_index(this.stmt, name.data_cstring)
             if idx <= 0 : throw .missing
             return idx.to(uint)
         }
@@ -218,40 +213,40 @@ value STATE_DONE (2)
 
     /// Returns the name of result column `index` (0-based), or `""` when out of range.
     + fn column_name(index: uint) String {
-        @unsafe
         if this.finalized || this.con.closed || index >= this.col_count_val : return ""
         let known = this.column_names
-        if isset(known) : return known.get(index) !? ""
-        let name = sqlite3_column_name(this.stmt, index.to(i32))
+        if isset(known) : return known.get(index) ! ""
+        let name: ?cstring = null
+        @unsafe : name = sqlite3_column_name(this.stmt, index.to(i32))
         return isset(name) ? name.to(String) : ""
     }
 
     /// Returns the declared SQL type of result column `index` (e.g. `"INTEGER"`, `"TEXT"`), or
     /// `""` for expressions and out-of-range columns.
     + fn column_decltype(index: uint) String {
-        @unsafe
         if this.finalized || this.con.closed || index >= this.col_count_val : return ""
-        let decl = sqlite3_column_decltype(this.stmt, index.to(i32))
+        let decl: ?cstring = null
+        @unsafe : decl = sqlite3_column_decltype(this.stmt, index.to(i32))
         return isset(decl) ? decl.to(String) : ""
     }
 
     /// Returns true if the statement makes no direct changes to the database file.
     + fn is_read_only() bool {
-        @unsafe
         if this.finalized || this.con.closed : return true
-        return sqlite3_stmt_readonly(this.stmt) != 0
+        @unsafe : return sqlite3_stmt_readonly(this.stmt) != 0
     }
 
     /// Returns the SQL of this statement with bound parameter values expanded, or `""` when
     /// closed.
     + fn expanded_sql() String {
-        @unsafe
         if this.finalized || this.con.closed : return ""
-        let raw = sqlite3_expanded_sql(this.stmt)
-        if !isset(raw) : return ""
-        let out: String = raw
-        sqlite3_free(raw.@cast(?ptr))
-        return out
+        @unsafe {
+            let raw = sqlite3_expanded_sql(this.stmt)
+            if !isset(raw) : return ""
+            let out: String = raw
+            sqlite3_free(raw.@cast(?ptr))
+            return out
+        }
     }
 
     /// Releases the statement. Running it afterwards throws `closed`.
@@ -282,14 +277,14 @@ value STATE_DONE (2)
 
     // Lazily reads parameter names from SQLite once per prepared statement
     fn load_param_names() Array[String] {
-        @unsafe
         let existing = this.names
         if isset(existing) : return existing
         let count = this.param_count_val
         let names = Array[String].new(count)
         let i: uint = 1
         while i <= count {
-            let raw = sqlite3_bind_parameter_name(this.stmt, i.to(i32))
+            let raw: ?cstring = null
+            @unsafe : raw = sqlite3_bind_parameter_name(this.stmt, i.to(i32))
             if !isset(raw) {
                 names.append("")
             } else {
@@ -307,10 +302,11 @@ value STATE_DONE (2)
     // Puts the statement back in the state it was prepared in. A statement from `prepare`
     // keeps its values, which `bind` promises
     fn rewind() {
-        @unsafe
         if this.finalized : return
-        sqlite3_reset(this.stmt)
-        if !this.user_prepared : sqlite3_clear_bindings(this.stmt)
+        @unsafe {
+            sqlite3_reset(this.stmt)
+            if !this.user_prepared : sqlite3_clear_bindings(this.stmt)
+        }
     }
 
     // Stops the statement when it is running, since SQLite binds only to an idle one
@@ -332,17 +328,15 @@ value STATE_DONE (2)
     }
 
     fn finalize() {
-        @unsafe
         if this.finalized : return
         this.finalized = true
-        sqlite3_finalize(this.stmt)
+        @unsafe : sqlite3_finalize(this.stmt)
     }
 
     // Finalizes a statement that is dropped without `close()` while its connection lives on
-    fn gc_free() {
-        @unsafe
+    fn _on_free() {
         if this.finalized : return
         this.finalized = true
-        sqlite3_finalize(this.stmt)
+        @unsafe : sqlite3_finalize(this.stmt)
     }
 }

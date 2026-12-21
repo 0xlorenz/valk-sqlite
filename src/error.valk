@@ -78,8 +78,8 @@
 }
 
 fn fail_db(db: DB, code: i32, sql: String) !Error $throw {
-    @unsafe
-    let message: String = sqlite3_errmsg(db)
+    let message: String = ""
+    @unsafe : message = sqlite3_errmsg(db)
     throw_code(code, message, sql)
 }
 

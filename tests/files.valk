@@ -9,9 +9,9 @@ test "Files and WAL" {
     assert(!db.is_read_only())
 
     // WAL is the default, so readers and a writer can work at the same time
-    assert((db.get_pragma("journal_mode") !? "").lower() == "wal")
+    assert((db.get_pragma("journal_mode") ! "").lower() == "wal")
     // Foreign keys are on, which SQLite itself leaves off
-    assert((db.get_pragma("foreign_keys") !? "") == "1")
+    assert((db.get_pragma("foreign_keys") ! "") == "1")
 
     db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)") ! { assert(false) return }
     db.run("INSERT INTO notes (body) VALUES (:body)", .{ "body" => "written" }) ! { assert(false) return }

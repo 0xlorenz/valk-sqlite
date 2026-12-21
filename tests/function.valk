@@ -7,7 +7,7 @@ test "Custom functions" {
 
     // A function of one argument
     db.create_function("slugify", 1, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
-        let text = (args.get(0) !? sqlite.Value.null()).to_string()
+        let text = (args.get(0) ! sqlite.Value.null()).to_string()
         return sqlite.Value.of(text.lower().replace(" ", "-"))
     }, true) ! { println(E.message) assert(false) return }
 
@@ -15,8 +15,8 @@ test "Custom functions" {
 
     // Numbers in and out
     db.create_function("add_up", 2, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
-        let a = (args.get(0) !? sqlite.Value.null()).to_float()
-        let b = (args.get(1) !? sqlite.Value.null()).to_float()
+        let a = (args.get(0) ! sqlite.Value.null()).to_float()
+        let b = (args.get(1) ! sqlite.Value.null()).to_float()
         return sqlite.Value.of_float(a + b)
     }) ! { assert(false) return }
     assert((db.value("SELECT add_up(1.5, 2)") ! { assert(false) return }).to_float() == 3.5)
@@ -30,7 +30,7 @@ test "Custom functions" {
 
     // NULL and blobs travel both ways
     db.create_function("describe", 1, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
-        let value = args.get(0) !? sqlite.Value.null()
+        let value = args.get(0) ! sqlite.Value.null()
         if value.is_null() : return sqlite.Value.of("nothing")
         if value.is_blob() : return sqlite.Value.of("blob of " + value.to_string().length)
         return sqlite.Value.of("a " + (value.type == sqlite.TYPE.int ? "number" : "text"))
@@ -40,7 +40,7 @@ test "Custom functions" {
     assert((db.value("SELECT describe(x'00ff00')") ! { assert(false) return }).to_string() == "blob of 3")
 
     db.create_function("to_blob", 1, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
-        return sqlite.Value.of_blob((args.get(0) !? sqlite.Value.null()).to_string())
+        return sqlite.Value.of_blob((args.get(0) ! sqlite.Value.null()).to_string())
     }) ! { assert(false) return }
     let blob = db.value("SELECT to_blob('abc')") ! { assert(false) return }
     assert(blob.is_blob())
@@ -70,8 +70,8 @@ test "Custom functions over many rows" {
 
     // The handler allocates for every row, and collects garbage while SQLite holds the stack
     db.create_function("decorate", 2, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
-        let n = (args.get(0) !? sqlite.Value.null()).to_int()
-        let s = (args.get(1) !? sqlite.Value.null()).to_string()
+        let n = (args.get(0) ! sqlite.Value.null()).to_int()
+        let s = (args.get(1) ! sqlite.Value.null()).to_string()
         let parts = Array[String]{ "[", n.to(String), "] ", s }
         if n % 100 == 0 : gc.collect()
         return sqlite.Value.of(parts.join(""))

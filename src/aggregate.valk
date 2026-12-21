@@ -62,7 +62,6 @@ extend Connection {
     /// let middle = db.value("SELECT median(score) FROM results") ! panic("%{E.message}")
     /// ```
     + fn create_aggregate(name: String, arg_count: int, new_state: fn()(Aggregate), deterministic: bool (false), direct_only: bool (false)) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
         if arg_count < -1 || arg_count > 127 : throw .syntax("Aggregate arg_count must be between -1 and 127", SQLITE_RANGE, "CREATE AGGREGATE " + name)
 
@@ -75,7 +74,8 @@ extend Connection {
         let step: fnptr(CONTEXT, i32, ptr)() = call_aggregate_step
         let final: fnptr(CONTEXT)() = call_aggregate_final
         let destroy: fnptr(?ptr)() = destroy_aggregate
-        let code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), encoding,
+        let code: i32 = 0
+        @unsafe : code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), encoding,
             id.@cast(ptr), null, step.@cast(ptr), final.@cast(ptr), destroy.@cast(ptr))
         if code != SQLITE_OK {
             registered_aggregates.remove(id)
@@ -85,10 +85,10 @@ extend Connection {
 
     /// Removes an aggregate function that was registered with `create_aggregate`.
     + fn remove_aggregate(name: String, arg_count: int) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
         if arg_count < -1 || arg_count > 127 : throw .syntax("Aggregate arg_count must be between -1 and 127", SQLITE_RANGE, "DROP AGGREGATE " + name)
-        let code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), SQLITE_UTF8, null, null, null, null, null)
+        let code: i32 = 0
+        @unsafe : code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), SQLITE_UTF8, null, null, null, null, null)
         if code != SQLITE_OK : this.fail(code, "DROP AGGREGATE " + name)
     }
 
@@ -112,7 +112,6 @@ extend Connection {
     /// db.query("SELECT name FROM users ORDER BY name COLLATE nocase_unicode") ! panic("%{E.message}")
     /// ```
     + fn create_collation(name: String, compare: fn(String, String)(int)) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
 
         let id = next_function_id++
@@ -120,7 +119,8 @@ extend Connection {
 
         let trampoline: fnptr(?ptr, i32, ?ptr, i32, ?ptr)(i32) = call_collation
         let destroy: fnptr(?ptr)() = destroy_collation
-        let code = sqlite3_create_collation_v2(this.db, name.data_cstring, SQLITE_UTF8, id.@cast(ptr), trampoline.@cast(ptr), destroy.@cast(ptr))
+        let code: i32 = 0
+        @unsafe : code = sqlite3_create_collation_v2(this.db, name.data_cstring, SQLITE_UTF8, id.@cast(ptr), trampoline.@cast(ptr), destroy.@cast(ptr))
         if code != SQLITE_OK {
             registered_collations.remove(id)
             this.fail(code, "CREATE COLLATION " + name)
@@ -133,7 +133,6 @@ extend Connection {
     /// Ideal for large `ORDER BY` sorts and indexes where a string collation would allocate
     /// twice per comparison.
     + fn create_collation_bytes(name: String, compare: fn(local &[u8], local &[u8])(int)) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
 
         let id = next_function_id++
@@ -141,7 +140,8 @@ extend Connection {
 
         let trampoline: fnptr(?ptr, i32, ?ptr, i32, ?ptr)(i32) = call_collation_bytes
         let destroy: fnptr(?ptr)() = destroy_byte_collation
-        let code = sqlite3_create_collation_v2(this.db, name.data_cstring, SQLITE_UTF8, id.@cast(ptr), trampoline.@cast(ptr), destroy.@cast(ptr))
+        let code: i32 = 0
+        @unsafe : code = sqlite3_create_collation_v2(this.db, name.data_cstring, SQLITE_UTF8, id.@cast(ptr), trampoline.@cast(ptr), destroy.@cast(ptr))
         if code != SQLITE_OK {
             registered_byte_collations.remove(id)
             this.fail(code, "CREATE COLLATION " + name)
@@ -151,9 +151,9 @@ extend Connection {
     /// Removes a collation that was registered with `create_collation` or
     /// `create_collation_bytes`.
     + fn remove_collation(name: String) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
-        let code = sqlite3_create_collation_v2(this.db, name.data_cstring, SQLITE_UTF8, null, null, null)
+        let code: i32 = 0
+        @unsafe : code = sqlite3_create_collation_v2(this.db, name.data_cstring, SQLITE_UTF8, null, null, null)
         if code != SQLITE_OK : this.fail(code, "DROP COLLATION " + name)
     }
 }
@@ -181,97 +181,103 @@ fn destroy_byte_collation(app: ?ptr) {
 
 // One row of an aggregation
 fn call_aggregate_step(context: CONTEXT, arg_count: i32, args: ptr) {
-    @unsafe
-    let state = aggregate_state(context) ! {
-        set_function_error(context, E.message)
-        return
-    }
-    let count: uint = arg_count > 0 ? arg_count.to(uint) : 0
-    let values = Array[Value].new(count)
-    let i: uint = 0
-    while i < count {
-        let value = args.@cast(*[?VALUE])[i]
-        if !isset(value) : values.append(Value.null())
-        else : values.append(read_sql_value(value))
-        i++
-    }
-    state.step(values) ! {
-        set_function_error(context, E.message)
-        return
+    @unsafe {
+        let state = aggregate_state(context) ! {
+            set_function_error(context, E.message)
+            return
+        }
+        let count: uint = arg_count > 0 ? arg_count.to(uint) : 0
+        let values = Array[Value].new(count)
+        let i: uint = 0
+        while i < count {
+            let value = args.@cast(*[?VALUE])[i]
+            if !isset(value) : values.append(Value.null())
+            else : values.append(read_sql_value(value))
+            i++
+        }
+        state.step(values) ! {
+            set_function_error(context, E.message)
+            return
+        }
     }
 }
 
 // The end of an aggregation: passes 0 to sqlite3_aggregate_context per SQLite's rule, always
 // cleans up any live state, and answers from a fresh state when zero rows were stepped
 fn call_aggregate_final(context: CONTEXT) {
-    @unsafe
-    let slot = sqlite3_aggregate_context(context, 0)
-    let id: uint = 0
-    if isset(slot) {
-        id = slot.@cast(*uint)[0]
-        slot.@cast(*uint)[0] = 0
-    }
-    let state: ?Aggregate = null
-    if id != 0 {
-        state = live_aggregates.get(id) !? null
-        live_aggregates.remove(id)
-        if !isset(state) {
-            set_function_error(context, "The state of this aggregation is gone")
+    @unsafe {
+        let slot = sqlite3_aggregate_context(context, 0)
+        let id: uint = 0
+        if isset(slot) {
+            id = slot.@cast(*uint)[0]
+            slot.@cast(*uint)[0] = 0
+        }
+        let state: ?Aggregate = null
+        if id != 0 {
+            state = live_aggregates.get(id) ! null
+            live_aggregates.remove(id)
+            if !isset(state) {
+                set_function_error(context, "The state of this aggregation is gone")
+                return
+            }
+        } else {
+            let data = sqlite3_user_data(context)
+            if !isset(data) {
+                set_function_error(context, "This aggregate function is not registered")
+                return
+            }
+            let entry = registered_aggregates.get(data.@cast(uint)) ! {
+                set_function_error(context, "This aggregate function is no longer registered")
+                return
+            }
+            state = entry.new_state()
+        }
+        let result = state.finish() ! {
+            set_function_error(context, E.message)
             return
         }
-    } else {
-        let data = sqlite3_user_data(context)
-        if !isset(data) {
-            set_function_error(context, "This aggregate function is not registered")
-            return
-        }
-        let entry = registered_aggregates.get(data.@cast(uint)) ! {
-            set_function_error(context, "This aggregate function is no longer registered")
-            return
-        }
-        state = entry.new_state()
+        set_function_result(context, result)
     }
-    let result = state.finish() ! {
-        set_function_error(context, E.message)
-        return
-    }
-    set_function_result(context, result)
 }
 
 // The object collecting this aggregation, made on the first row it is asked for
 fn aggregate_state(context: CONTEXT) Aggregate !Error {
-    @unsafe
-    let data = sqlite3_user_data(context)
-    if !isset(data) : throw .error("This aggregate function is not registered", 0, "")
-    let entry = registered_aggregates.get(data.@cast(uint)) ! {
-        throw .error("This aggregate function is no longer registered", 0, "")
-    }
-
-    // Eight bytes of scratch per aggregation, which hold the id of the state object.
-    let slot = sqlite3_aggregate_context(context, size_of(uint).to(i32))
-    if !isset(slot) : throw .error("Out of memory allocating aggregate context", 0, "")
-
-    let id = slot.@cast(*uint)[0]
-    if id != 0 {
-        return live_aggregates.get(id) ! {
-            throw .error("The state of this aggregation is gone", 0, "")
+    @unsafe {
+        let data = sqlite3_user_data(context)
+        if !isset(data) : throw .error("This aggregate function is not registered", 0, "")
+        let entry = registered_aggregates.get(data.@cast(uint)) ! {
+            throw .error("This aggregate function is no longer registered", 0, "")
         }
-    }
 
-    let state = entry.new_state()
-    id = next_aggregate_id++
-    live_aggregates.set(id, state)
-    slot.@cast(*uint)[0] = id
-    return state
+        // Eight bytes of scratch per aggregation, which hold the id of the state object.
+        let slot = sqlite3_aggregate_context(context, size_of(uint).to(i32))
+        if !isset(slot) : throw .error("Out of memory allocating aggregate context", 0, "")
+
+        let id = slot.@cast(*uint)[0]
+        if id != 0 {
+            return live_aggregates.get(id) ! {
+                throw .error("The state of this aggregation is gone", 0, "")
+            }
+        }
+
+        let state = entry.new_state()
+        id = next_aggregate_id++
+        live_aggregates.set(id, state)
+        slot.@cast(*uint)[0] = id
+        return state
+    }
 }
 
 // Two pieces of text, ordered by a closure
 fn call_collation(app: ?ptr, left_length: i32, left_data: ?ptr, right_length: i32, right_data: ?ptr) i32 {
-    @unsafe
     if !isset(app) : return 0
     let entry = registered_collations.get(app.@cast(uint)) ! return 0
-    let left = isset(left_data) && left_length > 0 ? String.copy_from_ptr(left_data, left_length.to(uint)) : ""
-    let right = isset(right_data) && right_length > 0 ? String.copy_from_ptr(right_data, right_length.to(uint)) : ""
+    let left = ""
+    let right = ""
+    @unsafe {
+        if isset(left_data) && left_length > 0 : left = String.copy_from_ptr(left_data, left_length.to(uint))
+        if isset(right_data) && right_length > 0 : right = String.copy_from_ptr(right_data, right_length.to(uint))
+    }
     let result = entry.compare(left, right)
     if result < 0 : return -1
     if result > 0 : return 1
@@ -280,16 +286,17 @@ fn call_collation(app: ?ptr, left_length: i32, left_data: ?ptr, right_length: i3
 
 // Zero-copy byte-slice collation entry point
 fn call_collation_bytes(app: ?ptr, left_length: i32, left_data: ?ptr, right_length: i32, right_data: ?ptr) i32 {
-    @unsafe
     if !isset(app) : return 0
     let entry = registered_byte_collations.get(app.@cast(uint)) ! return 0
     let left: &[u8] = empty_bytes()
-    if isset(left_data) && left_length > 0 {
-        left = [u8]{ owner: null, data: left_data.@cast(*[u8]), length: left_length.to(uint) }
-    }
     let right: &[u8] = empty_bytes()
-    if isset(right_data) && right_length > 0 {
-        right = [u8]{ owner: null, data: right_data.@cast(*[u8]), length: right_length.to(uint) }
+    @unsafe {
+        if isset(left_data) && left_length > 0 {
+            left = [u8]{ owner: null, data: left_data.@cast(*[u8]), length: left_length.to(uint) }
+        }
+        if isset(right_data) && right_length > 0 {
+            right = [u8]{ owner: null, data: right_data.@cast(*[u8]), length: right_length.to(uint) }
+        }
     }
     let result = entry.compare(left, right)
     if result < 0 : return -1

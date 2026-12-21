@@ -35,7 +35,7 @@ test "Basics" {
 
     // Column names of the last query
     assert(db.column_names.length == 3)
-    assert((db.column_names.get(1) !? "") == "name")
+    assert((db.column_names.get(1) ! "") == "name")
 
     // One row at a time, into the same map
     db.query("SELECT name FROM users ORDER BY name DESC") ! { assert(false) return }
@@ -45,7 +45,7 @@ test "Basics" {
         names.append((row["name"] ?? sqlite.Value.null()).to_string())
     }
     assert(names.length == 2)
-    assert((names.get(0) !? "") == "Bob")
+    assert((names.get(0) ! "") == "Bob")
 
     // One value
     assert((db.value("SELECT count(*) FROM users") ! { assert(false) return }).to_int() == 2)

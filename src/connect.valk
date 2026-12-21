@@ -86,7 +86,6 @@
 
 fn open_database(path: String, options: OpenOptions) Connection !Error {
     drain_pending_cleanups()
-    @unsafe
     let flags: i32 = SQLITE_OPEN_NOMUTEX
     if options.read_only : flags |= SQLITE_OPEN_READONLY
     else {
@@ -96,16 +95,19 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
     if options.uri : flags |= SQLITE_OPEN_URI
 
     let handle: ?DB = null
-    let code = sqlite3_open_v2(path.data_cstring, @ref(handle), flags, null)
+    let code: i32 = 0
+    @unsafe : code = sqlite3_open_v2(path.data_cstring, @ref(handle), flags, null)
     if !isset(handle) {
         throw .open("Cannot open '" + path + "': out of memory", code.to(int), "")
     }
-    if code != SQLITE_OK {
-        let message: String = sqlite3_errmsg(handle)
-        sqlite3_close_v2(handle)
-        throw .open("Cannot open '" + path + "': " + message, code.to(int), "")
+    @unsafe {
+        if code != SQLITE_OK {
+            let message: String = sqlite3_errmsg(handle)
+            sqlite3_close_v2(handle)
+            throw .open("Cannot open '" + path + "': " + message, code.to(int), "")
+        }
+        sqlite3_extended_result_codes(handle, 1)
     }
-    sqlite3_extended_result_codes(handle, 1)
 
     let con = Connection {
         db: handle
@@ -161,8 +163,7 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
     named_binds: Map[Value] (.{})
 
     fn init(options: OpenOptions) !Error {
-        @unsafe
-        if options.busy_timeout_ms > 0 : sqlite3_busy_timeout(this.db, clamp_i32(options.busy_timeout_ms))
+        if options.busy_timeout_ms > 0 : @unsafe : sqlite3_busy_timeout(this.db, clamp_i32(options.busy_timeout_ms))
         if options.foreign_keys : this.exec("PRAGMA foreign_keys = ON") !>
         if !this.in_memory && !options.read_only && options.journal != Journal.keep {
             this.exec("PRAGMA journal_mode = " + journal_name(options.journal)) !>
@@ -206,7 +207,6 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
         if this.closed : throw .closed("The connection is closed", 0, "")
         this.stop()
         if this.debug : println("EXEC: " + sql)
-        @unsafe
         let rest = sql
         while true {
             rest = trim_space(rest)
@@ -214,59 +214,59 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
             if rest.length > i32.$max.to(uint) {
                 throw .error("SQL statement exceeds maximum length", SQLITE_TOOBIG, "")
             }
-            let stmt: ?STMT = null
-            let tail: ?ptr = null
-            let code = sqlite3_prepare_v2(this.db, rest.data, rest.length.to(i32), @ref(stmt), @ref(tail))
-            if code != SQLITE_OK : this.fail(code, rest)
-            if !isset(stmt) : return // Only whitespace or a comment was left
-            let step = sqlite3_step(stmt)
-            while step == SQLITE_ROW {
-                step = sqlite3_step(stmt)
-            }
-            if step != SQLITE_DONE {
-                let message: String = sqlite3_errmsg(this.db)
+            @unsafe {
+                let stmt: ?STMT = null
+                let tail: ?ptr = null
+                let code = sqlite3_prepare_v2(this.db, rest.data, rest.length.to(i32), @ref(stmt), @ref(tail))
+                if code != SQLITE_OK : this.fail(code, rest)
+                if !isset(stmt) : return // Only whitespace or a comment was left
+                let step = sqlite3_step(stmt)
+                while step == SQLITE_ROW {
+                    step = sqlite3_step(stmt)
+                }
+                if step != SQLITE_DONE {
+                    let message: String = sqlite3_errmsg(this.db)
+                    sqlite3_finalize(stmt)
+                    throw_code(step, message, rest)
+                }
                 sqlite3_finalize(stmt)
-                throw_code(step, message, rest)
+                this.read_counters()
+                // Continue with what follows this statement
+                if !isset(tail) : return
+                let used = tail.@cast(uint) - rest.data.@cast(uint)
+                if used >= rest.length : return
+                rest = rest.range(used, rest.length - used)
             }
-            sqlite3_finalize(stmt)
-            this.read_counters()
-            // Continue with what follows this statement
-            if !isset(tail) : return
-            let used = tail.@cast(uint) - rest.data.@cast(uint)
-            if used >= rest.length : return
-            rest = rest.range(used, rest.length - used)
         }
     }
 
     /// Returns whether a transaction is open.
     + fn in_transaction() bool {
-        @unsafe
         if this.closed : return false
-        return sqlite3_get_autocommit(this.db) == 0
+        @unsafe : return sqlite3_get_autocommit(this.db) == 0
     }
 
     /// Returns whether the database can only be read.
     + fn is_read_only() bool {
-        @unsafe
         if this.closed : return true
-        return sqlite3_db_readonly(this.db, "main".data_cstring) == 1
+        @unsafe : return sqlite3_db_readonly(this.db, "main".data_cstring) == 1
     }
 
     /// Returns the total number of rows inserted, updated or deleted since this connection was
     /// opened.
     + fn total_changes() uint {
-        @unsafe
         if this.closed : return 0
-        let count = sqlite3_total_changes(this.db)
+        let count: i32 = 0
+        @unsafe : count = sqlite3_total_changes(this.db)
         return count > 0 ? count.to(uint) : 0
     }
 
     /// Returns the file path of the database named `name` (default `"main"`), or `""` when the
     /// connection is closed, in-memory, temporary, or has no database with that name.
     + fn db_filename(name: String ("main")) String {
-        @unsafe
         if this.closed : return ""
-        let file = sqlite3_db_filename(this.db, name.data_cstring)
+        let file: ?cstring = null
+        @unsafe : file = sqlite3_db_filename(this.db, name.data_cstring)
         if !isset(file) : return ""
         return file.to(String)
     }
@@ -274,9 +274,9 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
     /// Sets how long statements wait for another connection to release a lock, in milliseconds,
     /// before throwing `busy`. Setting 0 disables waiting.
     + fn set_busy_timeout(ms: uint) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
-        let code = sqlite3_busy_timeout(this.db, clamp_i32(ms))
+        let code: i32 = 0
+        @unsafe : code = sqlite3_busy_timeout(this.db, clamp_i32(ms))
         if code != SQLITE_OK : this.fail(code, "")
     }
 
@@ -285,17 +285,16 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
     /// For stopping a running query safely from another thread, obtain an `InterruptHandle`
     /// with `interrupt_handle()` and call `handle.interrupt()` on it instead.
     + fn interrupt() {
-        @unsafe
         let state = this.interrupt_state
         if isset(state) {
             interrupt_state_acquire(state)
             let db = state.db
-            if isset(db) : sqlite3_interrupt(db)
+            if isset(db) : @unsafe : sqlite3_interrupt(db)
             interrupt_state_release(state)
             return
         }
         if this.closed : return
-        sqlite3_interrupt(this.db)
+        @unsafe : sqlite3_interrupt(this.db)
     }
 
     /// Runs `PRAGMA name = value`, for a setting this package has no option for.
@@ -308,15 +307,16 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
         this.stop()
         if this.debug : println("EXEC: " + sql)
         let statement = this.prepare_statement(sql) !>
-        @unsafe
-        let step = sqlite3_step(statement.stmt)
-        while step == SQLITE_ROW {
-            step = sqlite3_step(statement.stmt)
-        }
-        if step != SQLITE_DONE {
-            let message: String = sqlite3_errmsg(this.db)
-            statement.finalize()
-            throw_code(step, message, sql)
+        @unsafe {
+            let step = sqlite3_step(statement.stmt)
+            while step == SQLITE_ROW {
+                step = sqlite3_step(statement.stmt)
+            }
+            if step != SQLITE_DONE {
+                let message: String = sqlite3_errmsg(this.db)
+                statement.finalize()
+                throw_code(step, message, sql)
+            }
         }
         statement.finalize()
         this.read_counters()
@@ -349,7 +349,6 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
     /// Closes the connection and releases every prepared statement and open blob handle.
     /// Further calls throw `closed`.
     + fn close() {
-        @unsafe
         if this.closed : return
         this.closed = true
         this.detach_interrupt_handle()
@@ -373,27 +372,26 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
         this.release_progress_handler()
         this.current = null
         // SQLite invokes xDestroy on every registered function, aggregate and collation here
-        sqlite3_close_v2(this.db)
+        @unsafe : sqlite3_close_v2(this.db)
         drain_pending_cleanups()
     }
 
-    fn gc_free() {
-        @unsafe
+    fn _on_free() {
         if this.closed : return
         this.closed = true
         this.detach_interrupt_handle()
         if this.wal_hook_id > 0 {
-            sqlite3_wal_hook(this.db, null, null)
+            @unsafe : sqlite3_wal_hook(this.db, null, null)
             queue_cleanup(CLEANUP_WAL, this.wal_hook_id)
             this.wal_hook_id = 0
         }
         if this.progress_handler_id > 0 {
-            sqlite3_progress_handler(this.db, 0, null, null)
+            @unsafe : sqlite3_progress_handler(this.db, 0, null, null)
             queue_cleanup(CLEANUP_PROGRESS, this.progress_handler_id)
             this.progress_handler_id = 0
         }
         in_gc_free = true
-        sqlite3_close_v2(this.db)
+        @unsafe : sqlite3_close_v2(this.db)
         in_gc_free = false
     }
 
@@ -444,16 +442,16 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
     }
 
     fn read_counters() {
-        @unsafe
-        let changes = sqlite3_changes(this.db)
-        this.affected_rows = changes > 0 ? changes.to(uint) : 0
-        this.last_insert_id = sqlite3_last_insert_rowid(this.db).to(int)
+        @unsafe {
+            let changes = sqlite3_changes(this.db)
+            this.affected_rows = changes > 0 ? changes.to(uint) : 0
+            this.last_insert_id = sqlite3_last_insert_rowid(this.db).to(int)
+        }
     }
 
     // Turns a SQLite result code into a thrown error
     fn fail(code: i32, sql: String) !Error $throw {
-        @unsafe
-        fail_db(this.db, code, sql)
+        @unsafe : fail_db(this.db, code, sql)
     }
 }
 
@@ -462,7 +460,7 @@ fn is_memory_path(path: String, uri: bool) bool {
     if !uri || !path.starts_with("file:") : return false
     let q = path.index_of_byte('?') ! return false
     let query = path.range(q + 1, path.length - q - 1)
-    let hash = query.index_of_byte('#') !? query.length
+    let hash = query.index_of_byte('#') ! query.length
     if hash < query.length : query = query.range(0, hash)
     let parts = query.split("&")
     each parts as part {

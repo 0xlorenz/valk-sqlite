@@ -32,15 +32,15 @@ test "Through the sql package" {
     let rows = db.all("SELECT * FROM users ORDER BY id") ! { println(E.message) assert(false) return }
     assert(rows.length == 2)
     let first = rows.get(0) ! { assert(false) return }
-    assert((first.get("name") !? sql.Value.null()).to_string() == "Ada")
-    assert((first.get("age") !? sql.Value.null()).to_int() == 36)
-    assert((first.get("active") !? sql.Value.null()).to_bool())
-    assert((first.get("avatar") !? sql.Value.of("x")).is_null())
+    assert((first.get("name") ! sql.Value.null()).to_string() == "Ada")
+    assert((first.get("age") ! sql.Value.null()).to_int() == 36)
+    assert((first.get("active") ! sql.Value.null()).to_bool())
+    assert((first.get("avatar") ! sql.Value.of("x")).is_null())
 
     // One row, one value
     let one = db.one("SELECT * FROM users WHERE name = :name", .{ "name" => "Bob" }) ! { assert(false) return }
     assert(isset(one))
-    if isset(one) : assert((one.get("age") !? sql.Value.null()).to_int() == 20)
+    if isset(one) : assert((one.get("age") ! sql.Value.null()).to_int() == 20)
     assert(!isset(db.one("SELECT * FROM users WHERE name = :name", .{ "name" => "nobody" }) ! { assert(false) return }))
     assert((db.value("SELECT count(*) FROM users") ! { assert(false) return }).to_int() == 2)
 
@@ -83,7 +83,7 @@ test "The builder against a real database" {
     query.order_by("views DESC")
     let rows = query.all() ! { println(E.message) assert(false) return }
     assert(rows.length == 2)
-    assert(((rows.get(0) !? .{}).get("title") !? sql.Value.null()).to_string() == "third")
+    assert(((rows.get(0) ! .{}).get("title") ! sql.Value.null()).to_string() == "third")
 
     // IN lists
     let in_rows = db.select().from("posts").where_in("title", .{ sql.Value.of("first"), sql.Value.of("second") }).all() ! { assert(false) return }
@@ -104,7 +104,7 @@ test "The builder against a real database" {
         return
     }
     assert(returned.length == 1)
-    assert(((returned.get(0) !? .{}).get("id") !? sql.Value.null()).to_int() > 0)
+    assert(((returned.get(0) ! .{}).get("id") ! sql.Value.null()).to_int() > 0)
 }
 
 class SqlPost {
@@ -222,7 +222,7 @@ test "A pool of real connections" {
 // The names a query answered with, sorted, so a test can read as one line
 fn names_of(found: Array[Map[sql.Value]]) String {
     let names: Array[String] = .{}
-    each found as row : names.append((row.get("name") !? sql.Value.null()).to_string())
+    each found as row : names.append((row.get("name") ! sql.Value.null()).to_string())
     names.sort()
     return names.join(",")
 }
@@ -316,7 +316,7 @@ test "Complex conditions against a real database" {
         .order_by("role")
         .all() ! { println(E.message) assert(false) return }
     assert(grouped.length == 1)
-    assert(((grouped.get(0) !? .{}).get("role") !? sql.Value.null()).to_string() == "admin")
+    assert(((grouped.get(0) ! .{}).get("role") ! sql.Value.null()).to_string() == "admin")
 
     // An UPDATE with an OR touches exactly the rows it should
     let changed = db.update("users")
@@ -375,7 +375,7 @@ test "Upserts, pages and counts against a real database" {
         .all() ! { println(E.message) assert(false) return }
     assert(page_two.length == 10)
     // 25 posts, every fifth unpublished: 20 published, so page two starts at the eleventh
-    assert(((page_two.get(0) !? .{}).get("title") !? sql.Value.null()).to_string() == "post 13")
+    assert(((page_two.get(0) ! .{}).get("title") ! sql.Value.null()).to_string() == "post 13")
 
     // The count of the same query, without its page
     let total = db.select("title")
@@ -397,8 +397,8 @@ test "Upserts, pages and counts against a real database" {
         .order_by("posts.id")
         .all() ! { println(E.message) assert(false) return }
     assert(with_comments.length == 3)
-    assert(((with_comments.get(0) !? .{}).get("comments") !? sql.Value.null()).to_int() == 2)
-    assert(((with_comments.get(2) !? .{}).get("comments") !? sql.Value.null()).to_int() == 0)
+    assert(((with_comments.get(0) ! .{}).get("comments") ! sql.Value.null()).to_int() == 2)
+    assert(((with_comments.get(2) ! .{}).get("comments") ! sql.Value.null()).to_int() == 0)
 }
 
 test "A transaction without a closure, against a real database" {
@@ -453,12 +453,12 @@ test "Chunking a real table" {
     }) ! { println(E.message) assert(false) return }
     assert(seen == 250)
     assert(pages.length == 3)
-    assert((pages.get(2) !? 0) == 50)
+    assert((pages.get(2) ! 0) == 50)
 
     // Walking by id, writing to every row as it goes: the writes would have ended a plain walk
     let updated = db.select().from("users").chunk_by_id("id", 60, fn(rows: Array[Map[sql.Value]]) bool !sql.Error {
         each rows as row {
-            db.exec("UPDATE users SET checked = 1 WHERE id = :id", .{ "id" => row.get("id") !? sql.Value.null() }) !>
+            db.exec("UPDATE users SET checked = 1 WHERE id = :id", .{ "id" => row.get("id") ! sql.Value.null() }) !>
         }
         return true
     }) ! { println(E.message) assert(false) return }
@@ -481,11 +481,11 @@ test "Chunking a real table" {
     // One row at a time, without holding the result
     let names: Array[String] = .{}
     let walked = db.each_row("SELECT name FROM users ORDER BY id LIMIT 5", .{}, fn(row: Map[sql.Value]) bool !sql.Error {
-        names.append((row.get("name") !? sql.Value.null()).to_string())
+        names.append((row.get("name") ! sql.Value.null()).to_string())
         return true
     }) ! { println(E.message) assert(false) return }
     assert(walked == 5)
-    assert((names.get(0) !? "") == "user 1")
+    assert((names.get(0) ! "") == "user 1")
 }
 
 test "valk-sql: lists and where forms against SQLite" {

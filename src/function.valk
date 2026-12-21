@@ -42,7 +42,6 @@ extend Connection {
     /// The handler runs while the query runs, on the same thread, so it may not use the
     /// connection it was registered on.
     + fn create_function(name: String, arg_count: int, handler: fn(Array[Value])(Value !Error), deterministic: bool (false), direct_only: bool (false)) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
         if arg_count < -1 || arg_count > 127 : throw .syntax("Function arg_count must be between -1 and 127", SQLITE_RANGE, "CREATE FUNCTION " + name)
 
@@ -54,7 +53,8 @@ extend Connection {
         if direct_only : encoding |= SQLITE_DIRECTONLY
         let trampoline: fnptr(CONTEXT, i32, ptr)() = call_sql_function
         let destroy: fnptr(?ptr)() = destroy_sql_function
-        let code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), encoding,
+        let code: i32 = 0
+        @unsafe : code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), encoding,
             id.@cast(ptr), trampoline.@cast(ptr), null, null, destroy.@cast(ptr))
         if code != SQLITE_OK {
             registered.remove(id)
@@ -64,10 +64,10 @@ extend Connection {
 
     /// Removes a function that was registered with `create_function`.
     + fn remove_function(name: String, arg_count: int) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
         if arg_count < -1 || arg_count > 127 : throw .syntax("Function arg_count must be between -1 and 127", SQLITE_RANGE, "DROP FUNCTION " + name)
-        let code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), SQLITE_UTF8, null, null, null, null, null)
+        let code: i32 = 0
+        @unsafe : code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), SQLITE_UTF8, null, null, null, null, null)
         if code != SQLITE_OK : this.fail(code, "DROP FUNCTION " + name)
     }
 }
@@ -81,76 +81,78 @@ fn destroy_sql_function(app: ?ptr) {
 
 // The one C entry point: every registered function comes through here
 fn call_sql_function(context: CONTEXT, arg_count: i32, args: ptr) {
-    @unsafe
-    let data = sqlite3_user_data(context)
-    if !isset(data) {
-        set_function_error(context, "This function is not registered")
-        return
-    }
-    let entry = registered.get(data.@cast(uint)) ! {
-        set_function_error(context, "This function is no longer registered")
-        return
-    }
+    @unsafe {
+        let data = sqlite3_user_data(context)
+        if !isset(data) {
+            set_function_error(context, "This function is not registered")
+            return
+        }
+        let entry = registered.get(data.@cast(uint)) ! {
+            set_function_error(context, "This function is no longer registered")
+            return
+        }
 
-    // `args` is an array of pointers to the values
-    let count: uint = arg_count > 0 ? arg_count.to(uint) : 0
-    let values = Array[Value].new(count)
-    let i: uint = 0
-    while i < count {
-        let value = args.@cast(*[?VALUE])[i]
-        if !isset(value) : values.append(Value.null())
-        else : values.append(read_sql_value(value))
-        i++
-    }
+        // `args` is an array of pointers to the values
+        let count: uint = arg_count > 0 ? arg_count.to(uint) : 0
+        let values = Array[Value].new(count)
+        let i: uint = 0
+        while i < count {
+            let value = args.@cast(*[?VALUE])[i]
+            if !isset(value) : values.append(Value.null())
+            else : values.append(read_sql_value(value))
+            i++
+        }
 
-    let result = entry.handler(values) ! {
-        set_function_error(context, E.message)
-        return
+        let result = entry.handler(values) ! {
+            set_function_error(context, E.message)
+            return
+        }
+        set_function_result(context, result)
     }
-    set_function_result(context, result)
 }
 
 fn read_sql_value(value: VALUE) Value {
-    @unsafe
-    let type = sqlite3_value_type(value)
-    if type == SQLITE_NULL : return Value.null()
-    if type == SQLITE_INTEGER : return Value { type: TYPE.int, int_value: sqlite3_value_int64(value).to(int) }
-    if type == SQLITE_FLOAT : return Value { type: TYPE.float, float_value: sqlite3_value_double(value).to(float) }
-    let data = sqlite3_value_blob(value)
-    let length = sqlite3_value_bytes(value)
-    let bytes = ""
-    if isset(data) && length > 0 : bytes = String.copy_from_ptr(data, length.to(uint))
-    return Value {
-        type: type == SQLITE_BLOB ? TYPE.blob : TYPE.string
-        string_value: bytes
+    @unsafe {
+        let type = sqlite3_value_type(value)
+        if type == SQLITE_NULL : return Value.null()
+        if type == SQLITE_INTEGER : return Value { type: TYPE.int, int_value: sqlite3_value_int64(value).to(int) }
+        if type == SQLITE_FLOAT : return Value { type: TYPE.float, float_value: sqlite3_value_double(value).to(float) }
+        let data = sqlite3_value_blob(value)
+        let length = sqlite3_value_bytes(value)
+        let bytes = ""
+        if isset(data) && length > 0 : bytes = String.copy_from_ptr(data, length.to(uint))
+        return Value {
+            type: type == SQLITE_BLOB ? TYPE.blob : TYPE.string
+            string_value: bytes
+        }
     }
 }
 
 fn set_function_result(context: CONTEXT, value: Value) {
-    @unsafe
-    let type = value.type
-    if type == TYPE.null {
-        sqlite3_result_null(context)
-        return
+    @unsafe {
+        let type = value.type
+        if type == TYPE.null {
+            sqlite3_result_null(context)
+            return
+        }
+        if type == TYPE.int {
+            sqlite3_result_int64(context, value.int_value.to(i64))
+            return
+        }
+        if type == TYPE.float {
+            sqlite3_result_double(context, value.float_value.to(f64))
+            return
+        }
+        let bytes = value.string_value
+        let raw = bytes.length > 0 ? bytes.data : "".data
+        // SQLITE_TRANSIENT: sqlite copies the bytes, which it must, since this string is owned by
+        // the garbage collector
+        if type == TYPE.blob : sqlite3_result_blob64(context, raw, bytes.length.to(u64), sqlite_transient())
+        else : sqlite3_result_text64(context, raw, bytes.length.to(u64), sqlite_transient(), 1)
     }
-    if type == TYPE.int {
-        sqlite3_result_int64(context, value.int_value.to(i64))
-        return
-    }
-    if type == TYPE.float {
-        sqlite3_result_double(context, value.float_value.to(f64))
-        return
-    }
-    let bytes = value.string_value
-    let raw = bytes.length > 0 ? bytes.data : "".data
-    // SQLITE_TRANSIENT: sqlite copies the bytes, which it must, since this string is owned by
-    // the garbage collector
-    if type == TYPE.blob : sqlite3_result_blob64(context, raw, bytes.length.to(u64), sqlite_transient())
-    else : sqlite3_result_text64(context, raw, bytes.length.to(u64), sqlite_transient(), 1)
 }
 
 fn set_function_error(context: CONTEXT, message: String) {
-    @unsafe
     let raw = message.length > 0 ? message.data : "".data
-    sqlite3_result_error(context, raw, clamp_i32(message.length))
+    @unsafe : sqlite3_result_error(context, raw, clamp_i32(message.length))
 }

@@ -23,7 +23,7 @@ test "Prepared statements" {
     let find = db.prepare("SELECT id, name FROM users WHERE age >= :min AND age < :min + 3 ORDER BY id") ! { assert(false) return }
     let rows = find.select(.{ "min" => 5 }) ! { assert(false) return }
     assert(rows.length == 3)
-    assert(((rows.get(0) !? .{})["name"] ?? sqlite.Value.null()).to_string() == "user 5")
+    assert(((rows.get(0) ! .{})["name"] ?? sqlite.Value.null()).to_string() == "user 5")
     assert(db.column_names.length == 2)
 
     // Rows one at a time through the connection, then again with other values

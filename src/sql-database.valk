@@ -63,7 +63,7 @@ class SqlDriver is sql.Driver {
 
     + fn ping() bool {
         if this.con.closed : return false
-        let value = this.con.value("SELECT 1") !? Value.null()
+        let value = this.con.value("SELECT 1") ! Value.null()
         return value.to_int() == 1
     }
 
@@ -103,7 +103,6 @@ class SqlRows is sql.Rows {
 extend Connection {
     // The same as `fetch_row`, filling `sql.Value`s
     fn fetch_sql_row(row: Map[sql.Value]) bool !Error {
-        @unsafe
         if this.state != STATE_ROW : return false
         let statement = this.current
         if !isset(statement) : return false
@@ -112,8 +111,8 @@ extend Connection {
         let columns = this.column_names
         let i: uint = 0
         while i < statement.col_count_val {
-            let name = columns.get(i) !? i.to(String)
-            row.set(name, read_sql_column(statement.stmt, i.to(i32)))
+            let name = columns.get(i) ! i.to(String)
+            @unsafe : row.set(name, read_sql_column(statement.stmt, i.to(i32)))
             i++
         }
         this.affected_rows++
@@ -124,17 +123,18 @@ extend Connection {
 
 // Reads one column of the current row as a `sql.Value`
 fn read_sql_column(stmt: STMT, index: i32) sql.Value {
-    @unsafe
-    let type = sqlite3_column_type(stmt, index)
-    if type == SQLITE_NULL : return sql.Value.null()
-    if type == SQLITE_INTEGER : return sql.Value.of_int(sqlite3_column_int64(stmt, index).to(int))
-    if type == SQLITE_FLOAT : return sql.Value.of_float(sqlite3_column_double(stmt, index).to(float))
-    let data = sqlite3_column_blob(stmt, index)
-    let length = sqlite3_column_bytes(stmt, index).to(uint)
-    let bytes = ""
-    if isset(data) && length > 0 : bytes = String.copy_from_ptr(data, length)
-    if type == SQLITE_BLOB : return sql.Value.of_blob(bytes)
-    return sql.Value.of(bytes)
+    @unsafe {
+        let type = sqlite3_column_type(stmt, index)
+        if type == SQLITE_NULL : return sql.Value.null()
+        if type == SQLITE_INTEGER : return sql.Value.of_int(sqlite3_column_int64(stmt, index).to(int))
+        if type == SQLITE_FLOAT : return sql.Value.of_float(sqlite3_column_double(stmt, index).to(float))
+        let data = sqlite3_column_blob(stmt, index)
+        let length = sqlite3_column_bytes(stmt, index).to(uint)
+        let bytes = ""
+        if isset(data) && length > 0 : bytes = String.copy_from_ptr(data, length)
+        if type == SQLITE_BLOB : return sql.Value.of_blob(bytes)
+        return sql.Value.of(bytes)
+    }
 }
 
 // SQLite stores five kinds of value and `sql` names the same five, plus a boolean this database

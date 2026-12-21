@@ -150,14 +150,14 @@ test "Multi-row draining in exec, run, Statement.run, and valk-sql exec" {
     let calls = Array[uint]{}
     db.create_function("bump", 1, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
         calls.append(1)
-        return args.get(0) !? sqlite.Value.null()
+        return args.get(0) ! sqlite.Value.null()
     }) ! { assert(false) return }
     db.exec("SELECT bump(val) FROM items") ! { assert(false) return }
     assert(calls.length == 3)
 
     // Error on row 2+ during run() is propagated
     db.create_function("fail_on_two", 1, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
-        if (args.get(0) !? sqlite.Value.null()).to_int() == 2 : throw .error("boom on 2", 0, "")
+        if (args.get(0) ! sqlite.Value.null()).to_int() == 2 : throw .error("boom on 2", 0, "")
         return sqlite.Value.of_int(1)
     }) ! { assert(false) return }
     let failed = false
@@ -247,8 +247,8 @@ test "Pragmas, read_only DELETE mode, synchronous option, URI mode=memory, trail
     // Read-only open on a DELETE-mode database (previously errored trying to set WAL)
     let path = temp_path("ro-delete")
     let writer = sqlite.open(path, .{ journal: sqlite.Journal.delete, synchronous: sqlite.Synchronous.normal }) ! { println(E.message) assert(false) return }
-    assert((writer.get_pragma("journal_mode") !? "").lower() == "delete")
-    assert((writer.get_pragma("synchronous") !? "") == "1") // NORMAL = 1
+    assert((writer.get_pragma("journal_mode") ! "").lower() == "delete")
+    assert((writer.get_pragma("synchronous") ! "") == "1") // NORMAL = 1
     assert(writer.db_filename().ends_with("ro-delete.db"))
     writer.exec("CREATE TABLE t (n INTEGER)") ! { assert(false) return }
     writer.run("INSERT INTO t VALUES (1)") ! { assert(false) return }
@@ -435,7 +435,7 @@ test "Zero-copy byte collations, empty strings, remove_aggregate/collation, dire
     }) ! { assert(false) return }
     let by_len = db.select("SELECT w FROM words ORDER BY w COLLATE len_str") ! { assert(false) return }
     assert(by_len.length == 5)
-    assert(((by_len.get(0) !? .{})["w"] ?? sqlite.Value.of("x")).to_string() == "")
+    assert(((by_len.get(0) ! .{})["w"] ?? sqlite.Value.of("x")).to_string() == "")
 
     // Zero-copy byte collation
     db.create_collation_bytes("ascii_nocase", fn(a: local &[u8], b: local &[u8]) int {
@@ -455,9 +455,9 @@ test "Zero-copy byte collations, empty strings, remove_aggregate/collation, dire
     }) ! { assert(false) return }
 
     let ordered = db.select("SELECT w FROM words WHERE w <> '' ORDER BY w COLLATE ascii_nocase") ! { assert(false) return }
-    assert(((ordered.get(0) !? .{})["w"] ?? sqlite.Value.null()).to_string() == "apple")
-    assert(((ordered.get(1) !? .{})["w"] ?? sqlite.Value.null()).to_string() == "Banana")
-    assert(((ordered.get(2) !? .{})["w"] ?? sqlite.Value.null()).to_string() == "Cherry")
+    assert(((ordered.get(0) ! .{})["w"] ?? sqlite.Value.null()).to_string() == "apple")
+    assert(((ordered.get(1) ! .{})["w"] ?? sqlite.Value.null()).to_string() == "Banana")
+    assert(((ordered.get(2) ! .{})["w"] ?? sqlite.Value.null()).to_string() == "Cherry")
 
     // Remove collation
     db.remove_collation("ascii_nocase") ! { assert(false) return }
@@ -597,8 +597,8 @@ test "Online backup with progress, concurrent writes, and backup_from" {
 
     group.await_next() _
     assert(progress_rem.length >= 2)
-    assert((progress_rem.get(progress_rem.length - 1) !? 999) == 0)
-    assert((progress_tot.get(progress_tot.length - 1) !? 0) > 0)
+    assert((progress_rem.get(progress_rem.length - 1) ! 999) == 0)
+    assert((progress_tot.get(progress_tot.length - 1) ! 0) > 0)
 
     // Restore backup into an in-memory database with backup_from()
     let mem = memory() ! { assert(false) return }

@@ -80,7 +80,6 @@ extend Connection {
 
     // Runs a statement from `prepare` with `values` bound to its names
     fn query_prepared(statement: Statement, values: ?Map[?Value]) !Error {
-        @unsafe
         if this.closed || statement.finalized : throw .closed("The statement is closed", 0, statement.sql)
         this.stop()
         this.affected_rows = 0
@@ -88,7 +87,7 @@ extend Connection {
         this.column_names.clear()
         if this.debug : println("QUERY: " + statement.sql)
 
-        sqlite3_reset(statement.stmt)
+        @unsafe : sqlite3_reset(statement.stmt)
         if statement.bind_code != SQLITE_OK {
             let code = statement.bind_code
             let message = "Cannot bind the value of placeholder " + statement.bind_err_index
@@ -103,10 +102,10 @@ extend Connection {
                 let value = values.get(name) ! throw .syntax("No value for the placeholder ':" + name + "'", 0, statement.sql)
                 let index = (i + 1).to(i32)
                 if !isset(value) {
-                    sqlite3_bind_null(statement.stmt, index)
+                    @unsafe : sqlite3_bind_null(statement.stmt, index)
                     continue
                 }
-                bind_value(statement.stmt, index, value, statement.sql) ! {
+                @unsafe : bind_value(statement.stmt, index, value, statement.sql) ! {
                     statement.rewind()
                     throw E
                 }
@@ -117,10 +116,10 @@ extend Connection {
 
     // Takes the first step of a bound statement
     fn start(statement: Statement) !Error {
-        @unsafe
         this.row_open = false
         this.current = statement
-        let step = sqlite3_step(statement.stmt)
+        let step: i32 = 0
+        @unsafe : step = sqlite3_step(statement.stmt)
         if step == SQLITE_ROW {
             this.state = STATE_ROW
             this.read_column_names(statement)
@@ -136,24 +135,26 @@ extend Connection {
         }
         this.state = STATE_IDLE
         this.current = null
-        let message: String = sqlite3_errmsg(this.db)
+        let message: String = ""
+        @unsafe : message = sqlite3_errmsg(this.db)
         this.release_statement(statement)
         throw_code(step, message, statement.sql)
     }
 
     // Steps through all remaining rows until SQLITE_DONE (or error) and updates change counters
     fn drain() !Error {
-        @unsafe
         let statement = this.current
         if !isset(statement) : return
         while this.state == STATE_ROW {
-            let step = sqlite3_step(statement.stmt)
+            let step: i32 = 0
+            @unsafe : step = sqlite3_step(statement.stmt)
             if step == SQLITE_ROW : continue
             this.state = STATE_DONE
             this.row_open = false
             this.current = null
             if step != SQLITE_DONE {
-                let message: String = sqlite3_errmsg(this.db)
+                let message: String = ""
+                @unsafe : message = sqlite3_errmsg(this.db)
                 this.release_statement(statement)
                 throw_code(step, message, statement.sql)
             }
@@ -176,7 +177,6 @@ extend Connection {
     /// }
     /// ```
     + fn fetch_row(row: Map[Value]) bool !Error {
-        @unsafe
         this.settle() !>
         if this.state != STATE_ROW : return false
         let statement = this.current
@@ -186,8 +186,8 @@ extend Connection {
         let columns = this.column_names
         let i: uint = 0
         while i < statement.col_count_val {
-            let name = columns.get(i) !? i.to(String)
-            row.set(name, read_column(statement.stmt, i.to(i32)))
+            let name = columns.get(i) ! i.to(String)
+            @unsafe : row.set(name, read_column(statement.stmt, i.to(i32)))
             i++
         }
         this.affected_rows++
@@ -216,13 +216,12 @@ extend Connection {
     ///
     /// This is for the queries that answer with one value, such as `SELECT count(*) FROM users`.
     + fn fetch_value() Value !Error {
-        @unsafe
         this.settle() !>
         if this.state != STATE_ROW : return Value.null()
         let statement = this.current
         if !isset(statement) : return Value.null()
         let value = Value.null()
-        if statement.col_count_val > 0 : value = read_column(statement.stmt, 0)
+        if statement.col_count_val > 0 : @unsafe : value = read_column(statement.stmt, 0)
         this.affected_rows++
         this.advance(statement) !>
         return value
@@ -256,8 +255,8 @@ extend Connection {
 
     // Steps to the next row and closes the statement when there is none
     fn advance(statement: Statement) !Error {
-        @unsafe
-        let step = sqlite3_step(statement.stmt)
+        let step: i32 = 0
+        @unsafe : step = sqlite3_step(statement.stmt)
         if step == SQLITE_ROW {
             this.state = STATE_ROW
             return
@@ -266,7 +265,8 @@ extend Connection {
         this.current = null
         let rows = this.affected_rows
         if step != SQLITE_DONE {
-            let message: String = sqlite3_errmsg(this.db)
+            let message: String = ""
+            @unsafe : message = sqlite3_errmsg(this.db)
             this.release_statement(statement)
             throw_code(step, message, statement.sql)
         }
@@ -277,7 +277,6 @@ extend Connection {
     }
 
     fn read_column_names(statement: Statement) {
-        @unsafe
         let known = statement.column_names
         if isset(known) {
             this.column_names.append_many(known)
@@ -286,7 +285,8 @@ extend Connection {
         let names = Array[String].new(statement.col_count_val)
         let i: uint = 0
         while i < statement.col_count_val {
-            let name = sqlite3_column_name(statement.stmt, i.to(i32))
+            let name: ?cstring = null
+            @unsafe : name = sqlite3_column_name(statement.stmt, i.to(i32))
             names.append(isset(name) ? name.to(String) : "")
             i++
         }
@@ -312,33 +312,34 @@ extend Connection {
     }
 
     fn prepare_statement(sql: String) Statement !Error {
-        @unsafe
         if sql.length > i32.$max.to(uint) {
             throw .error("SQL statement exceeds maximum length", SQLITE_TOOBIG, "")
         }
-        let stmt: ?STMT = null
-        let tail: ?ptr = null
-        let code = sqlite3_prepare_v2(this.db, sql.data, sql.length.to(i32), @ref(stmt), @ref(tail))
-        if code != SQLITE_OK || !isset(stmt) {
-            if code == SQLITE_OK : throw .syntax("The statement is empty", 0, sql)
-            this.fail(code, sql)
-        }
-        if isset(tail) {
-            let used = tail.@cast(uint) - sql.data.@cast(uint)
-            if used < sql.length && has_trailing_sql(sql, used) {
-                sqlite3_finalize(stmt)
-                throw .syntax("Multiple statements are not allowed here; use exec() for multi-statement scripts", 0, sql)
+        @unsafe {
+            let stmt: ?STMT = null
+            let tail: ?ptr = null
+            let code = sqlite3_prepare_v2(this.db, sql.data, sql.length.to(i32), @ref(stmt), @ref(tail))
+            if code != SQLITE_OK || !isset(stmt) {
+                if code == SQLITE_OK : throw .syntax("The statement is empty", 0, sql)
+                this.fail(code, sql)
             }
-        }
-        this.statements_prepared++
-        let col_count = sqlite3_column_count(stmt)
-        let param_count = sqlite3_bind_parameter_count(stmt)
-        return Statement {
-            stmt: stmt
-            sql: sql
-            con: this
-            col_count_val: col_count > 0 ? col_count.to(uint) : 0
-            param_count_val: param_count > 0 ? param_count.to(uint) : 0
+            if isset(tail) {
+                let used = tail.@cast(uint) - sql.data.@cast(uint)
+                if used < sql.length && has_trailing_sql(sql, used) {
+                    sqlite3_finalize(stmt)
+                    throw .syntax("Multiple statements are not allowed here; use exec() for multi-statement scripts", 0, sql)
+                }
+            }
+            this.statements_prepared++
+            let col_count = sqlite3_column_count(stmt)
+            let param_count = sqlite3_bind_parameter_count(stmt)
+            return Statement {
+                stmt: stmt
+                sql: sql
+                con: this
+                col_count_val: col_count > 0 ? col_count.to(uint) : 0
+                param_count_val: param_count > 0 ? param_count.to(uint) : 0
+            }
         }
     }
 
@@ -369,7 +370,6 @@ extend Connection {
     // Binds everything that was bound to the placeholders of the statement, using cached
     // parameter names to avoid per-query string allocations and C index lookups
     fn bind_values(statement: Statement) !Error {
-        @unsafe
         let count = statement.param_count_val
         if count == 0 : return
         let has_named = this.named_binds.length > 0
@@ -382,19 +382,19 @@ extend Connection {
         let next: uint = 0
         let i: uint = 0
         while i < count {
-            let name = names.get(i) !? ""
+            let name = names.get(i) ! ""
             let index = (i + 1).to(i32)
             if name.length == 0 {
                 if has_pos && next < values.length {
                     let value = values.get(next++) ! break
-                    bind_value(stmt, index, value, statement.sql) !>
+                    @unsafe : bind_value(stmt, index, value, statement.sql) !>
                 }
             } else if name != "?" && has_named {
                 let value = this.named_binds.get(name) ! {
                     i++
                     continue
                 }
-                bind_value(stmt, index, value, statement.sql) !>
+                @unsafe : bind_value(stmt, index, value, statement.sql) !>
             }
             i++
         }
@@ -438,46 +438,48 @@ fn has_trailing_sql(sql: String, offset: uint) bool {
 }
 
 fn bind_value(stmt: STMT, index: i32, value: Value, sql: String) !Error {
-    @unsafe
-    let code = bind_code(stmt, index, value)
+    let code: i32 = 0
+    @unsafe : code = bind_code(stmt, index, value)
     if code != SQLITE_OK : throw .error("Cannot bind the value at position " + index, code.to(int), sql)
 }
 
 fn bind_code(stmt: STMT, index: i32, value: Value) i32 {
-    @unsafe
-    let type = value.type
-    let code: i32 = SQLITE_OK
-    if type == TYPE.null : code = sqlite3_bind_null(stmt, index)
-    else if type == TYPE.int : code = sqlite3_bind_int64(stmt, index, value.int_value.to(i64))
-    else if type == TYPE.float : code = sqlite3_bind_double(stmt, index, value.float_value.to(f64))
-    else if type == TYPE.blob {
-        let data = value.string_value
-        let raw = data.length > 0 ? data.data : "".data
-        code = sqlite3_bind_blob64(stmt, index, raw, data.length.to(u64), sqlite_transient())
-    } else {
-        let text = value.string_value
-        let raw = text.length > 0 ? text.data : "".data
-        code = sqlite3_bind_text64(stmt, index, raw, text.length.to(u64), sqlite_transient(), 1)
+    @unsafe {
+        let type = value.type
+        let code: i32 = SQLITE_OK
+        if type == TYPE.null : code = sqlite3_bind_null(stmt, index)
+        else if type == TYPE.int : code = sqlite3_bind_int64(stmt, index, value.int_value.to(i64))
+        else if type == TYPE.float : code = sqlite3_bind_double(stmt, index, value.float_value.to(f64))
+        else if type == TYPE.blob {
+            let data = value.string_value
+            let raw = data.length > 0 ? data.data : "".data
+            code = sqlite3_bind_blob64(stmt, index, raw, data.length.to(u64), sqlite_transient())
+        } else {
+            let text = value.string_value
+            let raw = text.length > 0 ? text.data : "".data
+            code = sqlite3_bind_text64(stmt, index, raw, text.length.to(u64), sqlite_transient(), 1)
+        }
+        return code
     }
-    return code
 }
 
 // Reads one column of the current row
 fn read_column(stmt: STMT, index: i32) Value {
-    @unsafe
-    let type = sqlite3_column_type(stmt, index)
-    if type == SQLITE_NULL : return Value.null()
-    if type == SQLITE_INTEGER : return Value { type: TYPE.int, int_value: sqlite3_column_int64(stmt, index).to(int) }
-    if type == SQLITE_FLOAT : return Value { type: TYPE.float, float_value: sqlite3_column_double(stmt, index).to(float) }
-    // Text and blobs are both bytes; reading them through the blob functions keeps every byte,
-    // including a zero byte inside a text value
-    let data = sqlite3_column_blob(stmt, index)
-    let length = sqlite3_column_bytes(stmt, index).to(uint)
-    let bytes = ""
-    if isset(data) && length > 0 : bytes = String.copy_from_ptr(data, length)
-    return Value {
-        type: type == SQLITE_BLOB ? TYPE.blob : TYPE.string
-        string_value: bytes
+    @unsafe {
+        let type = sqlite3_column_type(stmt, index)
+        if type == SQLITE_NULL : return Value.null()
+        if type == SQLITE_INTEGER : return Value { type: TYPE.int, int_value: sqlite3_column_int64(stmt, index).to(int) }
+        if type == SQLITE_FLOAT : return Value { type: TYPE.float, float_value: sqlite3_column_double(stmt, index).to(float) }
+        // Text and blobs are both bytes; reading them through the blob functions keeps every byte,
+        // including a zero byte inside a text value
+        let data = sqlite3_column_blob(stmt, index)
+        let length = sqlite3_column_bytes(stmt, index).to(uint)
+        let bytes = ""
+        if isset(data) && length > 0 : bytes = String.copy_from_ptr(data, length)
+        return Value {
+            type: type == SQLITE_BLOB ? TYPE.blob : TYPE.string
+            string_value: bytes
+        }
     }
 }
 

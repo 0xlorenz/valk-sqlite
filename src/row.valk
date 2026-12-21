@@ -42,7 +42,7 @@ extend Connection {
     }
     /// Returns the name of column `index`, or "" when there is no such column.
     + fn col_name(index: uint) String {
-        return this.column_names.get(index) !? ""
+        return this.column_names.get(index) ! ""
     }
     /// Returns the index of the column named `name`.
     + fn col_index(name: String) uint !LookupError {
@@ -51,18 +51,18 @@ extend Connection {
     /// Returns the declared SQL type of column `index` (e.g. `"INTEGER"`, `"TEXT"`), or `""`
     /// for expressions, finished queries, or out-of-range columns.
     + fn col_decltype(index: uint) String {
-        @unsafe
-        let statement = this.current ?! return ""
+        let statement = this.current ?? return ""
         if index >= statement.col_count_val : return ""
-        let decl = sqlite3_column_decltype(statement.stmt, index.to(i32))
+        let decl: ?cstring = null
+        @unsafe : decl = sqlite3_column_decltype(statement.stmt, index.to(i32))
         return isset(decl) ? decl.to(String) : ""
     }
     /// Returns the kind of value in column `index` of the current row; `null` when there is
     /// no row or no such column.
     + fn col_type(index: uint) TYPE {
-        @unsafe
-        let stmt = this.row_stmt(index) ?! return TYPE.null
-        let type = sqlite3_column_type(stmt, index.to(i32))
+        let stmt = this.row_stmt(index) ?? return TYPE.null
+        let type: i32 = 0
+        @unsafe : type = sqlite3_column_type(stmt, index.to(i32))
         if type == SQLITE_INTEGER : return TYPE.int
         if type == SQLITE_FLOAT : return TYPE.float
         if type == SQLITE_BLOB : return TYPE.blob
@@ -79,71 +79,74 @@ extend Connection {
     /// Multiple views from the same row remain valid together until the next row is read or
     /// the query is finished.
     + fn col_view(index: uint) &[u8] {
-        @unsafe
-        let stmt = this.row_stmt(index) ?! return empty_bytes()
+        let stmt = this.row_stmt(index) ?? return empty_bytes()
         let i = index.to(i32)
-        let type = sqlite3_column_type(stmt, i)
-        if type == SQLITE_NULL : return empty_bytes()
-        // Numbers are formatted into col_buffer (reading them as text via SQLite would convert
-        // their column type). ByteBuffer views hold a GC owner on the backing String block, so
-        // earlier views remain valid even if col_buffer grows.
-        if type == SQLITE_INTEGER {
-            let buf = this.col_buffer
-            let start = buf.length
-            buf.write_int_ascii(sqlite3_column_int64(stmt, i).to(int))
-            return buf.view(start, buf.length - start)
+        @unsafe {
+            let type = sqlite3_column_type(stmt, i)
+            if type == SQLITE_NULL : return empty_bytes()
+            // Numbers are formatted into col_buffer (reading them as text via SQLite would convert
+            // their column type). ByteBuffer views hold a GC owner on the backing String block, so
+            // earlier views remain valid even if col_buffer grows.
+            if type == SQLITE_INTEGER {
+                let buf = this.col_buffer
+                let start = buf.length
+                buf.write_int_ascii(sqlite3_column_int64(stmt, i).to(int))
+                return buf.view(start, buf.length - start)
+            }
+            if type == SQLITE_FLOAT {
+                let buf = this.col_buffer
+                let start = buf.length
+                buf.write_f64_ascii_shortest(sqlite3_column_double(stmt, i))
+                return buf.view(start, buf.length - start)
+            }
+            // TEXT and BLOB: zero-copy direct slice over SQLite's row buffer, valid until next step/reset
+            let data = sqlite3_column_blob(stmt, i)
+            let length = sqlite3_column_bytes(stmt, i)
+            if !isset(data) || length <= 0 : return empty_bytes()
+            return [u8]{ owner: null, data: data.@cast(*[u8]), length: length.to(uint) }
         }
-        if type == SQLITE_FLOAT {
-            let buf = this.col_buffer
-            let start = buf.length
-            buf.write_f64_ascii_shortest(sqlite3_column_double(stmt, i))
-            return buf.view(start, buf.length - start)
-        }
-        // TEXT and BLOB: zero-copy direct slice over SQLite's row buffer, valid until next step/reset
-        let data = sqlite3_column_blob(stmt, i)
-        let length = sqlite3_column_bytes(stmt, i)
-        if !isset(data) || length <= 0 : return empty_bytes()
-        return [u8]{ owner: null, data: data.@cast(*[u8]), length: length.to(uint) }
     }
     /// Appends the bytes of column `index` (text, blob, or formatted number) into `out` and
     /// returns the number of bytes written. NULL writes 0 bytes.
     + fn col_bytes_into(index: uint, out: ByteBuffer) uint {
-        @unsafe
-        let stmt = this.row_stmt(index) ?! return 0
+        let stmt = this.row_stmt(index) ?? return 0
         let i = index.to(i32)
-        let type = sqlite3_column_type(stmt, i)
-        if type == SQLITE_NULL : return 0
-        let start = out.length
-        if type == SQLITE_INTEGER {
-            out.write_int_ascii(sqlite3_column_int64(stmt, i).to(int))
-            return out.length - start
+        @unsafe {
+            let type = sqlite3_column_type(stmt, i)
+            if type == SQLITE_NULL : return 0
+            let start = out.length
+            if type == SQLITE_INTEGER {
+                out.write_int_ascii(sqlite3_column_int64(stmt, i).to(int))
+                return out.length - start
+            }
+            if type == SQLITE_FLOAT {
+                out.write_f64_ascii_shortest(sqlite3_column_double(stmt, i))
+                return out.length - start
+            }
+            let data = sqlite3_column_blob(stmt, i)
+            let length = sqlite3_column_bytes(stmt, i)
+            if !isset(data) || length <= 0 : return 0
+            let len = length.to(uint)
+            out.reserve(len)
+            mem.copy_bytes(data, out.data.@offset(start), len)
+            out.skip(len)
+            return len
         }
-        if type == SQLITE_FLOAT {
-            out.write_f64_ascii_shortest(sqlite3_column_double(stmt, i))
-            return out.length - start
-        }
-        let data = sqlite3_column_blob(stmt, i)
-        let length = sqlite3_column_bytes(stmt, i)
-        if !isset(data) || length <= 0 : return 0
-        let len = length.to(uint)
-        out.reserve(len)
-        mem.copy_bytes(data, out.data.@offset(start), len)
-        out.skip(len)
-        return len
     }
     /// Returns column `index` as a new string, "" for NULL; numbers are formatted.
     + fn col_string(index: uint) String {
-        @unsafe
-        let stmt = this.row_stmt(index) ?! return ""
+        let stmt = this.row_stmt(index) ?? return ""
         let i = index.to(i32)
-        let type = sqlite3_column_type(stmt, i)
-        if type == SQLITE_NULL : return ""
-        if type == SQLITE_INTEGER : return sqlite3_column_int64(stmt, i).to(int).to(String)
-        if type == SQLITE_FLOAT : return sqlite3_column_double(stmt, i).to(float).to_shortest_string()
-        let data = sqlite3_column_blob(stmt, i)
-        let length = sqlite3_column_bytes(stmt, i)
-        if !isset(data) || length <= 0 : return ""
-        return String.copy_from_ptr(data, length.to(uint))
+        @unsafe {
+            let type = sqlite3_column_type(stmt, i)
+            if type == SQLITE_NULL : return ""
+            if type == SQLITE_INTEGER : return sqlite3_column_int64(stmt, i).to(int).to(String)
+            if type == SQLITE_FLOAT : return sqlite3_column_double(stmt, i).to(float).to_shortest_string()
+            let data = sqlite3_column_blob(stmt, i)
+            let length = sqlite3_column_bytes(stmt, i)
+            if !isset(data) || length <= 0 : return ""
+            return String.copy_from_ptr(data, length.to(uint))
+        }
     }
     /// Like `col_string`, but null for NULL.
     + fn col_string_or_null(index: uint) ?String {
@@ -153,9 +156,8 @@ extend Connection {
     /// Returns column `index` as an integer, converted the way SQLite converts: text is
     /// parsed, floats are truncated, NULL is 0.
     + fn col_int(index: uint) int {
-        @unsafe
-        let stmt = this.row_stmt(index) ?! return 0
-        return sqlite3_column_int64(stmt, index.to(i32)).to(int)
+        let stmt = this.row_stmt(index) ?? return 0
+        @unsafe : return sqlite3_column_int64(stmt, index.to(i32)).to(int)
     }
     /// Like `col_int`, but null for NULL.
     + fn col_int_or_null(index: uint) ?int {
@@ -174,9 +176,8 @@ extend Connection {
     }
     /// Returns column `index` as a float; text is parsed, NULL is 0.
     + fn col_float(index: uint) float {
-        @unsafe
-        let stmt = this.row_stmt(index) ?! return 0
-        return sqlite3_column_double(stmt, index.to(i32)).to(float)
+        let stmt = this.row_stmt(index) ?? return 0
+        @unsafe : return sqlite3_column_double(stmt, index.to(i32)).to(float)
     }
     /// Like `col_float`, but null for NULL.
     + fn col_float_or_null(index: uint) ?float {
@@ -185,17 +186,18 @@ extend Connection {
     }
     /// Returns column `index` as a bool, like `Value.to_bool`.
     + fn col_bool(index: uint) bool {
-        @unsafe
-        let stmt = this.row_stmt(index) ?! return false
+        let stmt = this.row_stmt(index) ?? return false
         let i = index.to(i32)
-        let type = sqlite3_column_type(stmt, i)
-        if type == SQLITE_INTEGER : return sqlite3_column_int64(stmt, i) != 0
-        if type == SQLITE_FLOAT : return sqlite3_column_double(stmt, i) != 0
-        if type == SQLITE_NULL || type == SQLITE_BLOB : return false
-        let data = sqlite3_column_blob(stmt, i)
-        let length = sqlite3_column_bytes(stmt, i)
-        if !isset(data) || length <= 0 : return false
-        return bytes_to_bool([u8]{ owner: null, data: data.@cast(*[u8]), length: length.to(uint) })
+        @unsafe {
+            let type = sqlite3_column_type(stmt, i)
+            if type == SQLITE_INTEGER : return sqlite3_column_int64(stmt, i) != 0
+            if type == SQLITE_FLOAT : return sqlite3_column_double(stmt, i) != 0
+            if type == SQLITE_NULL || type == SQLITE_BLOB : return false
+            let data = sqlite3_column_blob(stmt, i)
+            let length = sqlite3_column_bytes(stmt, i)
+            if !isset(data) || length <= 0 : return false
+            return bytes_to_bool([u8]{ owner: null, data: data.@cast(*[u8]), length: length.to(uint) })
+        }
     }
     /// Like `col_bool`, but null for NULL.
     + fn col_bool_or_null(index: uint) ?bool {
@@ -204,15 +206,14 @@ extend Connection {
     }
     /// Returns column `index` as a `Value`, as `fetch_row` would put it in the map.
     + fn col_value(index: uint) Value {
-        @unsafe
-        let stmt = this.row_stmt(index) ?! return Value.null()
-        return read_column(stmt, index.to(i32))
+        let stmt = this.row_stmt(index) ?? return Value.null()
+        @unsafe : return read_column(stmt, index.to(i32))
     }
 
     // The statement whose row `next_row` handed out, when it has column `index`
     fn row_stmt(index: uint) ?STMT {
         if !this.row_open : return null
-        let statement = this.current ?! return null
+        let statement = this.current ?? return null
         if index >= statement.col_count_val : return null
         return statement.stmt
     }
@@ -221,12 +222,11 @@ extend Connection {
     fn settle() !Error {
         if !this.row_open : return
         this.row_open = false
-        let statement = this.current ?! return
+        let statement = this.current ?? return
         this.advance(statement) !>
     }
 }
 
 fn empty_bytes() &[u8] $inline {
-    @unsafe
-    return [u8]{ owner: null, data: 0.@cast(*[u8]), length: 0 }
+    @unsafe : return [u8]{ owner: null, data: 0.@cast(*[u8]), length: 0 }
 }

@@ -43,8 +43,8 @@ use valk.json
     }
     /// Returns a blob value copied from a byte slice.
     + static fn of_blob_bytes(data: local &[u8]) Value {
-        @unsafe
-        let text = data.length > 0 ? String.copy_from_ptr(data.data.@cast(ptr), data.length) : ""
+        let text = ""
+        if data.length > 0 : @unsafe : text = String.copy_from_ptr(data.data.@cast(ptr), data.length)
         return Value { type: TYPE.blob, string_value: text }
     }
 
@@ -85,7 +85,7 @@ use valk.json
         if type == TYPE.int : return this.int_value
         if type == TYPE.float : return this.float_value.to(int)
         if type == TYPE.string || type == TYPE.blob {
-            return this.string_value.to_int() !? (this.string_value.to_float() !? 0).to(int)
+            return this.string_value.to_int() ! (this.string_value.to_float() ! 0).to(int)
         }
         return 0
     }
@@ -110,7 +110,7 @@ use valk.json
         let type = this.type
         if type == TYPE.float : return this.float_value
         if type == TYPE.int : return this.int_value
-        if type == TYPE.string || type == TYPE.blob : return this.string_value.to_float() !? 0
+        if type == TYPE.string || type == TYPE.blob : return this.string_value.to_float() ! 0
         return 0
     }
     /// Like `to_float`, but null for NULL.
@@ -140,7 +140,7 @@ use valk.json
         if type == TYPE.int : return json.new_int(this.int_value)
         if type == TYPE.float : return json.new_float(this.float_value)
         if type == TYPE.null : return json.new_null()
-        return json.decode(this.to_string()) !? json.new_null()
+        return json.decode(this.to_string()) ! json.new_null()
     }
 }
 

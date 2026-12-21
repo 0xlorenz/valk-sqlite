@@ -26,16 +26,15 @@
 
     /// Returns the size of the BLOB in bytes, or 0 when closed.
     + fn size() uint {
-        @unsafe
         if this.closed || this.con.closed : return 0
-        let n = sqlite3_blob_bytes(this.blob)
+        let n: i32 = 0
+        @unsafe : n = sqlite3_blob_bytes(this.blob)
         return n > 0 ? n.to(uint) : 0
     }
 
     /// Reads up to `out.length` bytes starting at `offset` directly into `out`, returning the
     /// number of bytes read (0 when `offset` is at or past the end of the BLOB).
     + fn read_into(offset: uint, out: local mut &[u8]) uint !Error {
-        @unsafe
         if this.closed || this.con.closed : throw .closed("The blob is closed", 0, "")
         if out.length == 0 : return 0
         let total = this.size()
@@ -45,7 +44,8 @@
         if offset > i32.$max.to(uint) || to_read > i32.$max.to(uint) {
             throw .error("Blob read offset or length exceeds SQLite limit", SQLITE_TOOBIG, "")
         }
-        let code = sqlite3_blob_read(this.blob, out.data.@cast(ptr), to_read.to(i32), offset.to(i32))
+        let code: i32 = 0
+        @unsafe : code = sqlite3_blob_read(this.blob, out.data.@cast(ptr), to_read.to(i32), offset.to(i32))
         if code != SQLITE_OK : this.con.fail(code, "BLOB READ")
         return to_read
     }
@@ -68,7 +68,6 @@
     /// Writes `data` into the BLOB starting at `offset`. The blob must have been opened with
     /// `writable: true`, and `offset + data.length` must not exceed `size()`.
     + fn write_at(offset: uint, data: local &[u8]) !Error {
-        @unsafe
         if this.closed || this.con.closed : throw .closed("The blob is closed", 0, "")
         if !this.writable : throw .readonly("The blob was opened read-only", SQLITE_READONLY, "")
         if data.length == 0 : return
@@ -79,15 +78,16 @@
         if offset > i32.$max.to(uint) || data.length > i32.$max.to(uint) {
             throw .error("Blob write offset or length exceeds SQLite limit", SQLITE_TOOBIG, "")
         }
-        let code = sqlite3_blob_write(this.blob, data.data.@cast(ptr), data.length.to(i32), offset.to(i32))
+        let code: i32 = 0
+        @unsafe : code = sqlite3_blob_write(this.blob, data.data.@cast(ptr), data.length.to(i32), offset.to(i32))
         if code != SQLITE_OK : this.con.fail(code, "BLOB WRITE")
     }
 
     /// Retargets this blob handle to another row in the same table and column without reopening.
     + fn reopen(rowid: int) !Error {
-        @unsafe
         if this.closed || this.con.closed : throw .closed("The blob is closed", 0, "")
-        let code = sqlite3_blob_reopen(this.blob, rowid.to(i64))
+        let code: i32 = 0
+        @unsafe : code = sqlite3_blob_reopen(this.blob, rowid.to(i64))
         if code != SQLITE_OK : this.con.fail(code, "BLOB REOPEN")
     }
 
@@ -97,17 +97,15 @@
     }
 
     fn close_handle() {
-        @unsafe
         if this.closed : return
         this.closed = true
-        sqlite3_blob_close(this.blob)
+        @unsafe : sqlite3_blob_close(this.blob)
     }
 
-    fn gc_free() {
-        @unsafe
+    fn _on_free() {
         if this.closed : return
         this.closed = true
-        sqlite3_blob_close(this.blob)
+        @unsafe : sqlite3_blob_close(this.blob)
     }
 }
 
@@ -118,13 +116,13 @@ extend Connection {
     ///
     /// Pass `writable: true` to allow `Blob.write_at`. `db_name` defaults to `"main"`.
     + fn open_blob(table: String, column: String, rowid: int, writable: bool (false), db_name: String ("main")) Blob !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
         let handle: ?BLOB = null
         let flags: i32 = writable ? 1 : 0
-        let code = sqlite3_blob_open(this.db, db_name.data_cstring, table.data_cstring, column.data_cstring, rowid.to(i64), flags, @ref(handle))
+        let code: i32 = 0
+        @unsafe : code = sqlite3_blob_open(this.db, db_name.data_cstring, table.data_cstring, column.data_cstring, rowid.to(i64), flags, @ref(handle))
         if code != SQLITE_OK || !isset(handle) {
-            if isset(handle) : sqlite3_blob_close(handle)
+            if isset(handle) : @unsafe : sqlite3_blob_close(handle)
             this.fail(code == SQLITE_OK ? SQLITE_ERROR : code, "BLOB OPEN " + table + "." + column)
         }
         let blob = Blob {

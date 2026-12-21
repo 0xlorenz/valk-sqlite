@@ -23,9 +23,8 @@ fn interrupt_state_release(state: *InterruptState) {
 }
 
 fn interrupt_state_unref(state: *InterruptState) {
-    @unsafe
     let prev = atomic(state.refs - 1)
-    if prev == 1 : mem.free(state)
+    if prev == 1 : @unsafe : mem.free(state)
 }
 
 /// A thread-safe handle for cancelling a running query on a `Connection` from another thread.
@@ -50,11 +49,10 @@ fn interrupt_state_unref(state: *InterruptState) {
     /// Interrupts any query currently running on the connection. Safe to call from any thread;
     /// does nothing if the connection is already closed.
     + fn interrupt() @threadsafe {
-        @unsafe
         let state = this.state
         interrupt_state_acquire(state)
         let db = state.db
-        if isset(db) : sqlite3_interrupt(db)
+        if isset(db) : @unsafe : sqlite3_interrupt(db)
         interrupt_state_release(state)
     }
 
@@ -67,7 +65,7 @@ fn interrupt_state_unref(state: *InterruptState) {
         return closed
     }
 
-    fn gc_free() @threadsafe {
+    fn _on_free() @threadsafe {
         interrupt_state_unref(this.state)
     }
 }
@@ -133,7 +131,6 @@ fn queue_cleanup(kind: u8, id: uint) {
 }
 
 fn drain_pending_cleanups() {
-    @unsafe
     let node = pending_cleanups
     if !isset(node) : return
     pending_cleanups = null
@@ -141,7 +138,7 @@ fn drain_pending_cleanups() {
         let next = node.next
         let kind = node.kind
         let id = node.id
-        mem.free(node)
+        @unsafe : mem.free(node)
         if kind == CLEANUP_FUNC : registered.remove(id)
         else if kind == CLEANUP_AGG : registered_aggregates.remove(id)
         else if kind == CLEANUP_COLL : registered_collations.remove(id)
@@ -178,7 +175,7 @@ extend Connection {
     }
 
     fn detach_interrupt_handle() {
-        let state = this.interrupt_state ?! return
+        let state = this.interrupt_state ?? return
         this.interrupt_state = null
         interrupt_state_acquire(state)
         state.db = null
@@ -188,9 +185,8 @@ extend Connection {
 
     /// Returns the current value of the SQLite run-time `limit` on this connection.
     + fn get_limit(limit: Limit) int !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
-        return sqlite3_limit(this.db, limit_id(limit), -1).to(int)
+        @unsafe : return sqlite3_limit(this.db, limit_id(limit), -1).to(int)
     }
 
     /// Sets the SQLite run-time `limit` on this connection to `value` and returns its previous
@@ -201,9 +197,8 @@ extend Connection {
     /// db.set_limit(sqlite.Limit.expr_depth, 100) ! panic("%{E.message}")
     /// ```
     + fn set_limit(limit: Limit, value: uint) int !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
-        return sqlite3_limit(this.db, limit_id(limit), clamp_i32(value)).to(int)
+        @unsafe : return sqlite3_limit(this.db, limit_id(limit), clamp_i32(value)).to(int)
     }
 
     /// Registers a progress callback invoked roughly every `steps` SQLite virtual machine
@@ -219,10 +214,9 @@ extend Connection {
     /// }) ! panic("%{E.message}")
     /// ```
     + fn progress_handler(steps: uint, handler: ?fn()(bool)) !Error {
-        @unsafe
         if this.closed : throw .closed("The connection is closed", 0, "")
         if steps == 0 || !isset(handler) {
-            sqlite3_progress_handler(this.db, 0, null, null)
+            @unsafe : sqlite3_progress_handler(this.db, 0, null, null)
             this.release_progress_handler()
             return
         }
@@ -230,15 +224,14 @@ extend Connection {
         let id = next_progress_handler_id++
         progress_handlers.set(id, ProgressHandler { handler: handler })
         let trampoline: fnptr(?ptr)(i32) = call_progress_handler
-        sqlite3_progress_handler(this.db, clamp_i32(steps), trampoline.@cast(ptr), id.@cast(ptr))
+        @unsafe : sqlite3_progress_handler(this.db, clamp_i32(steps), trampoline.@cast(ptr), id.@cast(ptr))
         this.progress_handler_id = id
         if old > 0 : progress_handlers.remove(old)
     }
 
     fn release_progress_handler() {
-        @unsafe
         if this.progress_handler_id == 0 : return
-        if !this.closed : sqlite3_progress_handler(this.db, 0, null, null)
+        if !this.closed : @unsafe : sqlite3_progress_handler(this.db, 0, null, null)
         progress_handlers.remove(this.progress_handler_id)
         this.progress_handler_id = 0
     }

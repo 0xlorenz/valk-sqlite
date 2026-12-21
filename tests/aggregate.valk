@@ -6,7 +6,7 @@ class Median is sqlite.Aggregate {
     values: Array[float] (.{})
 
     + fn step(args: Array[sqlite.Value]) !sqlite.Error {
-        let value = args.get(0) !? sqlite.Value.null()
+        let value = args.get(0) ! sqlite.Value.null()
         if value.is_null() : return
         this.values.append(value.to_float())
     }
@@ -14,7 +14,7 @@ class Median is sqlite.Aggregate {
         let values = this.values
         if values.length == 0 : return sqlite.Value.null()
         values.sort()
-        return sqlite.Value.of_float(values.get(values.length / 2) !? 0)
+        return sqlite.Value.of_float(values.get(values.length / 2) ! 0)
     }
 }
 
@@ -23,7 +23,7 @@ class Joined is sqlite.Aggregate {
     parts: Array[String] (.{})
 
     + fn step(args: Array[sqlite.Value]) !sqlite.Error {
-        this.parts.append((args.get(0) !? sqlite.Value.null()).to_string())
+        this.parts.append((args.get(0) ! sqlite.Value.null()).to_string())
         // Collect garbage while SQLite holds the stack
         if this.parts.length % 50 == 0 : gc.collect()
     }
