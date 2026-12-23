@@ -492,3 +492,7 @@ against it from `vendor/`.
 The update, commit and authorizer hooks are not bound (the WAL hook is), and neither are extensions, encryption,
 and the session and serialization interfaces. Scalar functions, aggregates and collations are,
 see above.
+
+## License
+
+[MIT](LICENSE).
