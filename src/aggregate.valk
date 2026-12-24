@@ -8,12 +8,19 @@
 global registered_aggregates: HashMap[uint, AggregateFunction] (.{})
 global live_aggregates: HashMap[uint, Aggregate] (.{})
 global next_aggregate_id: uint (1)
+global registered_windows: HashMap[uint, WindowFunction] (.{})
+global live_windows: HashMap[uint, WindowAggregate] (.{})
 global registered_collations: HashMap[uint, CollationFunction] (.{})
 global registered_byte_collations: HashMap[uint, ByteCollationFunction] (.{})
 
 class AggregateFunction {
     name: String
     new_state: fn()(Aggregate)
+}
+
+class WindowFunction {
+    name: String
+    new_state: fn()(WindowAggregate)
 }
 
 class CollationFunction {
@@ -34,6 +41,22 @@ class ByteCollationFunction {
     /// Takes one row into the result.
     + fn step(args: Array[Value]) !Error;
     /// Returns the result, after the last row.
+    + fn finish() Value !Error;
+}
+
+/// What a SQL window function does over a sliding frame of rows (`OVER (...)`).
+///
+/// `step` adds a row entering the frame, `inverse` removes a row leaving the frame, `value`
+/// returns the current frame's result without resetting state, and `finish` returns the final
+/// result for the partition.
++ interface WindowAggregate {
+    /// Adds one row entering the window frame.
+    + fn step(args: Array[Value]) !Error;
+    /// Removes one row leaving the sliding window frame.
+    + fn inverse(args: Array[Value]) !Error;
+    /// Returns the current value of the window frame without destroying state.
+    + fn value() Value !Error;
+    /// Returns the final value when the partition ends.
     + fn finish() Value !Error;
 }
 
@@ -90,6 +113,43 @@ extend Connection {
         let code: i32 = 0
         @unsafe : code = sqlite3_create_function_v2(this.db, name.data_cstring, arg_count.to(i32), SQLITE_UTF8, null, null, null, null, null)
         if code != SQLITE_OK : this.fail(code, "DROP AGGREGATE " + name)
+    }
+
+    /// Registers a SQL window function usable with `OVER (...)` (and also as a regular aggregate).
+    ///
+    /// `new_state` creates a `WindowAggregate` per partition. `arg_count` is the argument count or
+    /// `-1` for variadic.
+    + fn create_window_function(name: String, arg_count: int, new_state: fn()(WindowAggregate), deterministic: bool (false), direct_only: bool (false)) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        if arg_count < -1 || arg_count > 127 : throw .syntax("Window function arg_count must be between -1 and 127", SQLITE_RANGE, "CREATE WINDOW FUNCTION " + name)
+
+        let id = next_function_id++
+        registered_windows.set(id, WindowFunction { name: name, new_state: new_state })
+
+        let encoding: i32 = SQLITE_UTF8
+        if deterministic : encoding |= SQLITE_DETERMINISTIC
+        if direct_only : encoding |= SQLITE_DIRECTONLY
+        let step: fnptr(CONTEXT, i32, ptr)() = call_window_step
+        let final: fnptr(CONTEXT)() = call_window_final
+        let val_fn: fnptr(CONTEXT)() = call_window_value
+        let inv: fnptr(CONTEXT, i32, ptr)() = call_window_inverse
+        let destroy: fnptr(?ptr)() = destroy_window
+        let code: i32 = 0
+        @unsafe : code = sqlite3_create_window_function(this.db, name.data_cstring, arg_count.to(i32), encoding,
+            id.@cast(ptr), step.@cast(ptr), final.@cast(ptr), val_fn.@cast(ptr), inv.@cast(ptr), destroy.@cast(ptr))
+        if code != SQLITE_OK {
+            registered_windows.remove(id)
+            this.fail(code, "CREATE WINDOW FUNCTION " + name)
+        }
+    }
+
+    /// Removes a window function that was registered with `create_window_function`.
+    + fn remove_window_function(name: String, arg_count: int) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        if arg_count < -1 || arg_count > 127 : throw .syntax("Window function arg_count must be between -1 and 127", SQLITE_RANGE, "DROP WINDOW FUNCTION " + name)
+        let code: i32 = 0
+        @unsafe : code = sqlite3_create_window_function(this.db, name.data_cstring, arg_count.to(i32), SQLITE_UTF8, null, null, null, null, null, null)
+        if code != SQLITE_OK : this.fail(code, "DROP WINDOW FUNCTION " + name)
     }
 
     /// Registers a collation: a way of ordering text, used with `COLLATE` and by an index.
@@ -163,6 +223,13 @@ fn destroy_aggregate(app: ?ptr) {
     let id = app.@cast(uint)
     if in_gc_free : queue_cleanup(CLEANUP_AGG, id)
     else : registered_aggregates.remove(id)
+}
+
+fn destroy_window(app: ?ptr) {
+    if !isset(app) : return
+    let id = app.@cast(uint)
+    if in_gc_free : queue_cleanup(CLEANUP_WINDOW, id)
+    else : registered_windows.remove(id)
 }
 
 fn destroy_collation(app: ?ptr) {
@@ -265,6 +332,140 @@ fn aggregate_state(context: CONTEXT) Aggregate !Error {
         live_aggregates.set(id, state)
         slot.@cast(*uint)[0] = id
         return state
+    }
+}
+
+fn call_window_step(context: CONTEXT, arg_count: i32, args: ptr) {
+    @unsafe {
+        let state = window_state(context) ! {
+            set_function_error(context, E.message)
+            return
+        }
+        let values = read_sql_args(arg_count, args)
+        state.step(values) ! {
+            set_function_error(context, E.message)
+            return
+        }
+    }
+}
+
+fn call_window_inverse(context: CONTEXT, arg_count: i32, args: ptr) {
+    @unsafe {
+        let state = window_state(context) ! {
+            set_function_error(context, E.message)
+            return
+        }
+        let values = read_sql_args(arg_count, args)
+        state.inverse(values) ! {
+            set_function_error(context, E.message)
+            return
+        }
+    }
+}
+
+fn call_window_value(context: CONTEXT) {
+    @unsafe {
+        let slot = sqlite3_aggregate_context(context, 0)
+        let id: uint = isset(slot) ? slot.@cast(*uint)[0] : 0
+        let state: ?WindowAggregate = null
+        if id != 0 {
+            state = live_windows.get(id) ! null
+            if !isset(state) {
+                set_function_error(context, "The state of this window function is gone")
+                return
+            }
+        } else {
+            let data = sqlite3_user_data(context)
+            if !isset(data) {
+                set_function_error(context, "This window function is not registered")
+                return
+            }
+            let entry = registered_windows.get(data.@cast(uint)) ! {
+                set_function_error(context, "This window function is no longer registered")
+                return
+            }
+            state = entry.new_state()
+        }
+        let result = state.value() ! {
+            set_function_error(context, E.message)
+            return
+        }
+        set_function_result(context, result)
+    }
+}
+
+fn call_window_final(context: CONTEXT) {
+    @unsafe {
+        let slot = sqlite3_aggregate_context(context, 0)
+        let id: uint = 0
+        if isset(slot) {
+            id = slot.@cast(*uint)[0]
+            slot.@cast(*uint)[0] = 0
+        }
+        let state: ?WindowAggregate = null
+        if id != 0 {
+            state = live_windows.get(id) ! null
+            live_windows.remove(id)
+            if !isset(state) {
+                set_function_error(context, "The state of this window function is gone")
+                return
+            }
+        } else {
+            let data = sqlite3_user_data(context)
+            if !isset(data) {
+                set_function_error(context, "This window function is not registered")
+                return
+            }
+            let entry = registered_windows.get(data.@cast(uint)) ! {
+                set_function_error(context, "This window function is no longer registered")
+                return
+            }
+            state = entry.new_state()
+        }
+        let result = state.finish() ! {
+            set_function_error(context, E.message)
+            return
+        }
+        set_function_result(context, result)
+    }
+}
+
+fn window_state(context: CONTEXT) WindowAggregate !Error {
+    @unsafe {
+        let data = sqlite3_user_data(context)
+        if !isset(data) : throw .error("This window function is not registered", 0, "")
+        let entry = registered_windows.get(data.@cast(uint)) ! {
+            throw .error("This window function is no longer registered", 0, "")
+        }
+        let slot = sqlite3_aggregate_context(context, size_of(uint).to(i32))
+        if !isset(slot) : throw .error("Out of memory allocating window context", 0, "")
+
+        let id = slot.@cast(*uint)[0]
+        if id != 0 {
+            return live_windows.get(id) ! {
+                throw .error("The state of this window function is gone", 0, "")
+            }
+        }
+        let state = entry.new_state()
+        id = next_aggregate_id++
+        live_windows.set(id, state)
+        slot.@cast(*uint)[0] = id
+        return state
+    }
+}
+
+fn read_sql_args(arg_count: i32, args: ptr) Array[Value] {
+    @unsafe {
+        let count: uint = arg_count > 0 ? arg_count.to(uint) : 0
+        let values = Array[Value].new(count)
+        let i: uint = 0
+        while i < count {
+            let value = args.@cast(*[?VALUE])[i]
+            if !isset(value) : values.append(Value.null())
+            else : values.append(read_sql_value(value))
+            i++
+        }
+        return values
     }
 }
 

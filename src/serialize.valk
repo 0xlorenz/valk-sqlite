@@ -1,0 +1,100 @@
+use valk.mem
+
+// In-memory database snapshot serialization and deserialization (`sqlite3_serialize` / `sqlite3_deserialize`).
+
+extend Connection {
+
+    /// Serializes database schema `db_name` (default `"main"`) into raw SQLite database file bytes.
+    ///
+    /// Useful for snapshotting an `:memory:` database, shipping test fixtures, or transferring a
+    /// compact database image over the network.
+    + fn serialize(db_name: String ("main")) String !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let size: i64 = 0
+        @unsafe {
+            let raw = sqlite3_serialize(this.db, db_name.data_cstring, @ref(size), 0)
+            if !isset(raw) {
+                if size == 0 : return ""
+                this.fail(SQLITE_ERROR, "SERIALIZE " + db_name)
+            }
+            if size <= 0 {
+                sqlite3_free(raw)
+                return ""
+            }
+            let out = String.copy_from_ptr(raw, size.to(uint))
+            sqlite3_free(raw)
+            return out
+        }
+    }
+
+    /// Appends the serialized bytes of database schema `db_name` (default `"main"`) directly into
+    /// `out` and returns the number of bytes written.
+    + fn serialize_into(out: ByteBuffer, db_name: String ("main")) uint !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let size: i64 = 0
+        @unsafe {
+            let raw = sqlite3_serialize(this.db, db_name.data_cstring, @ref(size), 0)
+            if !isset(raw) {
+                if size == 0 : return 0
+                this.fail(SQLITE_ERROR, "SERIALIZE " + db_name)
+            }
+            if size <= 0 {
+                sqlite3_free(raw)
+                return 0
+            }
+            let len = size.to(uint)
+            let start = out.length
+            out.reserve(len)
+            mem.copy_bytes(raw, out.data.@offset(start), len)
+            out.skip(len)
+            sqlite3_free(raw)
+            return len
+        }
+    }
+
+    /// Replaces database schema `db_name` (default `"main"`) on this connection with an in-memory
+    /// database loaded from raw SQLite image bytes `data`.
+    ///
+    /// Pass `read_only: true` to prevent writes to the loaded database. WAL header version bytes
+    /// (offsets 18 and 19) are automatically normalized to legacy rollback format so snapshots
+    /// serialized from WAL-mode databases load cleanly into memory.
+    + fn deserialize(data: local &[u8], db_name: String ("main"), read_only: bool (false)) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        if data.length == 0 : throw .corrupt("Cannot deserialize an empty database image", SQLITE_NOTADB, "DESERIALIZE " + db_name)
+        this.stop()
+        this.clear_statement_cache()
+
+        let len = data.length
+        let flags: u32 = SQLITE_DESERIALIZE_FREEONCLOSE | (read_only ? SQLITE_DESERIALIZE_READONLY : SQLITE_DESERIALIZE_RESIZEABLE)
+        @unsafe {
+            let buf = sqlite3_malloc64(len.to(u64))
+            if !isset(buf) : throw .error("Out of memory allocating deserialize buffer", SQLITE_ERROR, "DESERIALIZE " + db_name)
+            mem.copy_bytes(data.data.@cast(ptr), buf, len)
+            // SQLite refuses to deserialize WAL-mode images (header bytes 18 & 19 == 2); normalize
+            // them to rollback mode (1) per sqlite3_deserialize documentation.
+            if len >= 100 && has_sqlite_header(buf) {
+                let bytes = buf.@cast(*[u8])
+                if bytes[18] == 2 && bytes[19] == 2 {
+                    bytes[18] = 1
+                    bytes[19] = 1
+                }
+            }
+            // Note: with SQLITE_DESERIALIZE_FREEONCLOSE, SQLite owns and frees `buf` even on error.
+            let code = sqlite3_deserialize(this.db, db_name.data_cstring, buf, len.to(i64), len.to(i64), flags)
+            if code != SQLITE_OK : this.fail(code, "DESERIALIZE " + db_name)
+        }
+    }
+}
+
+fn has_sqlite_header(buf: ptr) bool {
+    let magic = "SQLite format 3\x00"
+    @unsafe {
+        let bytes = buf.@cast(*[u8])
+        let i: uint = 0
+        while i < 16 {
+            if bytes[i] != magic[i] : return false
+            i++
+        }
+    }
+    return true
+}

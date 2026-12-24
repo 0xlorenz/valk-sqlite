@@ -73,6 +73,16 @@ extend Connection {
     + fn col_is_null(index: uint) bool {
         return this.col_type(index) == TYPE.null
     }
+    /// Returns the size in bytes of column `index` of the current row (0 for NULL or missing).
+    + fn col_bytes(index: uint) uint {
+        let stmt = this.row_stmt(index) ?? return 0
+        let i = index.to(i32)
+        @unsafe {
+            if sqlite3_column_type(stmt, i) == SQLITE_NULL : return 0
+            let n = sqlite3_column_bytes(stmt, i)
+            return n > 0 ? n.to(uint) : 0
+        }
+    }
     /// Returns a zero-copy byte view of column `index`, text or blob, without allocating;
     /// numbers are formatted into scratch storage and NULL returns an empty slice.
     ///

@@ -10,6 +10,10 @@ Namespaces: [main](#main)
 ## Enums for 'main'
 
 ```js
+// Action code passed to a `Connection.set_authorizer` callback.
++ enum AuthAction { create_index, create_table, create_temp_index, create_temp_table, create_temp_trigger, create_temp_view, create_trigger, create_view, delete, drop_index, drop_table, drop_temp_index, drop_temp_table, drop_temp_trigger, drop_temp_view, drop_trigger, drop_view, insert, pragma, read, select, transaction, update, attach, detach, alter_table, reindex, analyze, create_vtable, drop_vtable, function, savepoint, recursive, unknown }
+// Decision returned by a `Connection.set_authorizer` callback.
++ enum AuthDecision { allow, deny, ignore }
 // How hard `Connection.checkpoint` tries, the modes of `sqlite3_wal_checkpoint_v2`.
 + enum Checkpoint { passive, full, restart, truncate }
 // How SQLite keeps the rollback journal, which decides how readers and writers get along.
@@ -20,7 +24,23 @@ Namespaces: [main](#main)
 + enum Synchronous { off, normal, full, extra, keep }
 // The kinds of `Value`, which are the storage classes of SQLite.
 + enum TYPE { null, int, float, string, blob }
+// Where SQLite stores temporary tables and indices (`PRAGMA temp_store`).
++ enum TempStore { default, file, memory, keep }
+// Locking behavior when starting a SQLite transaction.
++ enum TransactionMode { deferred, immediate, exclusive }
+// The transaction state of a database schema (`sqlite3_txn_state`).
++ enum TxnState { none, read, write }
+// Row modification kind reported to `Connection.update_hook`.
++ enum UpdateOp { insert, delete, update }
 ```
+
+### AuthAction
+
+Action code passed to a `Connection.set_authorizer` callback.
+
+### AuthDecision
+
+Decision returned by a `Connection.set_authorizer` callback.
 
 ### Checkpoint
 
@@ -43,22 +63,53 @@ How aggressively SQLite flushes writes to disk (`PRAGMA synchronous`).
 
 The kinds of `Value`, which are the storage classes of SQLite.
 
+### TempStore
+
+Where SQLite stores temporary tables and indices (`PRAGMA temp_store`).
+
+### TransactionMode
+
+Locking behavior when starting a SQLite transaction.
+
+### TxnState
+
+The transaction state of a database schema (`sqlite3_txn_state`).
+
+### UpdateOp
+
+Row modification kind reported to `Connection.update_hook`.
+
 ## Functions for 'main'
 
 ```js
+// Unwraps a `sql.Rows` returned by `sqlite.database` as `sql.ColumnarRows` for zero-map `sql.RowScanner[T]` scanning, or returns `null` if `rows` came from another driver.
++ fn as_columnar(rows: Rows) ?ColumnarRows
 // Converts any supported value (integers, floats, bools, text, json values, and nullable versions of those) into a `Value`.
 + fn convert(ndata: $T) Value
 // Returns the connection as a `sql.Db`, the database type of the `valk-sql` package.
 + fn database(con: Connection) Db
+// Returns whether the linked SQLite library was compiled with `option` (e.g. `"ENABLE_FTS5"`).
++ fn has_compile_option(option: local &[u8]) bool
+// Returns whether the linked SQLite library has FTS5 full-text search enabled.
++ fn has_fts5() bool
+// Returns whether the linked SQLite library supports JSON functions (built-in since SQLite 3.38, or compiled with `ENABLE_JSON1`).
++ fn has_json() bool
 // Opens a database file, creating it when it does not exist.
 + fn open(path: String, options: OpenOptions (.{})) Connection !Error
 // Opens a database that lives in memory and disappears when the connection closes.
 + fn open_memory(options: OpenOptions (.{})) Connection !Error
+// Opens a database file with production WAL tuning (`OpenOptions.wal()`): WAL journal, `synchronous = NORMAL`, `foreign_keys = ON`, `temp_store = MEMORY`, 64 MiB cache, and 256 MiB mmap.
++ fn open_wal(path: String, busy_timeout_ms: uint (5000)) Connection !Error
 // Returns `?, ?, ?` for `count` values, to write an `IN (...)` list.
 + fn placeholders(count: uint) String
 // The SQLite version the program is linked against, such as `3.45.1`.
 + fn version() String
 ```
+
+### as_columnar
+
+Unwraps a `sql.Rows` returned by `sqlite.database` as `sql.ColumnarRows` for zero-map
+`sql.RowScanner[T]` scanning, or returns `null` if `rows` came from another driver.
 
 ### convert
 
@@ -83,6 +134,19 @@ let db = sqlite.database(sqlite.open("app.db") ! panic("%{E.message}"))
 db.exec("INSERT INTO users (name) VALUES (?)", .{ sql.Value.of("Ada") }) ! panic("%{E.message}")
 ```
 
+### has_compile_option
+
+Returns whether the linked SQLite library was compiled with `option` (e.g. `"ENABLE_FTS5"`).
+
+### has_fts5
+
+Returns whether the linked SQLite library has FTS5 full-text search enabled.
+
+### has_json
+
+Returns whether the linked SQLite library supports JSON functions (built-in since SQLite 3.38,
+or compiled with `ENABLE_JSON1`).
+
 ### open
 
 Opens a database file, creating it when it does not exist.
@@ -100,6 +164,11 @@ defer db.close()
 Opens a database that lives in memory and disappears when the connection closes.
 
 Every connection gets its own: two of them never see the same data.
+
+### open_wal
+
+Opens a database file with production WAL tuning (`OpenOptions.wal()`): WAL journal,
+`synchronous = NORMAL`, `foreign_keys = ON`, `temp_store = MEMORY`, 64 MiB cache, and 256 MiB mmap.
 
 ### placeholders
 
@@ -201,6 +270,8 @@ Attached database name on the source connection (default `"main"`).
 
     // Closes the blob handle. Safe to call more than once.
     + fn close() void
+    // Reads up to `length` bytes starting at `offset` into a new `String`.
+    + fn read(offset: uint, length: uint) String !Error
     // Reads the entire BLOB into a new `String`.
     + fn read_all() String !Error
     // Reads up to `out.length` bytes starting at `offset` directly into `out`, returning the number of bytes read (0 when `offset` is at or past the end of the BLOB).
@@ -233,6 +304,10 @@ blob.write_at(0, chunk) ! panic("%{E.message}")
 #### close
 
 Closes the blob handle. Safe to call more than once.
+
+#### read
+
+Reads up to `length` bytes starting at `offset` into a new `String`.
 
 #### read_all
 
@@ -286,6 +361,46 @@ The pages of the WAL that are now in the database file.
 The pages in the WAL.
 
 ```js
+// Schema metadata for a table column returned by `Connection.table_column_metadata`.
++ class ColumnMetadata {
+    // Whether the column is `AUTOINCREMENT`.
+    + auto_increment: bool
+    // Default collation sequence name (e.g. `"BINARY"`, `"NOCASE"`).
+    + collation: String
+    // Declared SQL type of the column (e.g. `"INTEGER"`, `"TEXT"`), or `""` when untyped.
+    + data_type: String
+    // Whether the column has a `NOT NULL` constraint.
+    + not_null: bool
+    // Whether the column is part of the primary key.
+    + primary_key: bool
+}
+```
+
+### ColumnMetadata
+
+Schema metadata for a table column returned by `Connection.table_column_metadata`.
+
+#### auto_increment
+
+Whether the column is `AUTOINCREMENT`.
+
+#### collation
+
+Default collation sequence name (e.g. `"BINARY"`, `"NOCASE"`).
+
+#### data_type
+
+Declared SQL type of the column (e.g. `"INTEGER"`, `"TEXT"`), or `""` when untyped.
+
+#### not_null
+
+Whether the column has a `NOT NULL` constraint.
+
+#### primary_key
+
+Whether the column is part of the primary key.
+
+```js
 // One connection to one database.
 + class Connection {
     // Rows changed by the last `INSERT`, `UPDATE` or `DELETE`; for a `SELECT` the number of rows that were read, known once every row has been fetched.
@@ -313,12 +428,18 @@ The pages in the WAL.
     + fn backup_from(path: String, options: BackupOptions (.{})) void !Error
     // Copies the whole database into a file, while other connections keep using it.
     + fn backup_to(path: String, options: BackupOptions (.{})) void !Error
+    // Copies this database directly into an already-open destination `Connection` (for example between two `:memory:` databases or from a file connection into an open `:memory:` snapshot).
+    + fn backup_to_connection(dest: Connection, options: BackupOptions (.{})) void !Error
     // Starts a transaction.
     + fn begin(immediate: bool (false)) void !Error
+    // Starts a transaction with an explicit locking mode (`deferred`, `immediate`, or `exclusive`).
+    + fn begin_with(mode: TransactionMode) void !Error
     // Binds a value to the `:name` placeholder of the next query.
     + fn bind(name: String, value: $T) void
     // Binds a value to the next `?` placeholder of the next query.
     + fn bindv(value: $T) void
+    // Returns the number of rows modified by the most recent `INSERT`, `UPDATE`, or `DELETE`.
+    + fn changes() uint
     // Copies the pages of the WAL into the database file, as a commit does on its own every 1000 pages unless `set_wal_autocheckpoint` changed that.
     + fn checkpoint(mode: Checkpoint (Checkpoint.passive), db_name: ?String (null)) CheckpointResult !Error
     // Removes the values bound with `bind` and `bindv`.
@@ -331,6 +452,8 @@ The pages in the WAL.
     + fn col_bool(index: uint) bool
     // Like `col_bool`, but null for NULL.
     + fn col_bool_or_null(index: uint) ?bool
+    // Returns the size in bytes of column `index` of the current row (0 for NULL or missing).
+    + fn col_bytes(index: uint) uint
     // Appends the bytes of column `index` (text, blob, or formatted number) into `out` and returns the number of bytes written. NULL writes 0 bytes.
     + fn col_bytes_into(index: uint, out: ByteBuffer) uint
     // Returns the number of columns of the current result.
@@ -367,6 +490,10 @@ The pages in the WAL.
     + fn col_view(index: uint) &[u8]
     // Commits the open transaction.
     + fn commit() void !Error
+    // Registers a callback invoked before a transaction commits.
+    + fn commit_hook(handler: ?fn()(bool)) void !Error
+    // Applies one or more pragma settings to this open connection.
+    + fn configure_pragmas(options: PragmaOptions) void !Error
     // Registers an aggregate function, which SQL can use like `count` or `sum`.
     + fn create_aggregate(name: String, arg_count: int, new_state: fn()(Aggregate), deterministic: bool (false), direct_only: bool (false)) void !Error
     // Registers a collation: a way of ordering text, used with `COLLATE` and by an index.
@@ -375,8 +502,16 @@ The pages in the WAL.
     + fn create_collation_bytes(name: String, compare: fn(local &[u8], local &[u8])(int)) void !Error
     // Registers a function that SQL on this connection can call.
     + fn create_function(name: String, arg_count: int, handler: fn(Array[Value])(Value !Error), deterministic: bool (false), direct_only: bool (false)) void !Error
+    // Registers a SQL window function usable with `OVER (...)` (and also as a regular aggregate).
+    + fn create_window_function(name: String, arg_count: int, new_state: fn()(WindowAggregate), deterministic: bool (false), direct_only: bool (false)) void !Error
     // Returns the file path of the database named `name` (default `"main"`), or `""` when the connection is closed, in-memory, temporary, or has no database with that name.
     + fn db_filename(name: String ("main")) String
+    // Replaces database schema `db_name` (default `"main"`) on this connection with an in-memory database loaded from raw SQLite image bytes `data`.
+    + fn deserialize(data: local &[u8], db_name: String ("main"), read_only: bool (false)) void !Error
+    // Zero-allocation streaming query: runs `sql` and calls `body(this)` for every row so the caller can read columns directly with `col_int`, `col_view`, etc. Return `false` from `body` to stop early. Always finishes the statement on exit and returns the row count.
+    + fn each_row(sql: String, body: local fn(Connection)(bool !Error), binds: ?Map[?Value] (null)) uint !Error
+    // Enables or disables loading native SQLite extensions on this connection.
+    + fn enable_load_extension(enabled: bool) void !Error
     // Runs one or more statements and reads no rows, for schema changes and scripts.
     + fn exec(sql: String) void !Error
     // Returns every row that is left.
@@ -401,30 +536,54 @@ The pages in the WAL.
     + fn interrupt() void
     // Returns a thread-safe `InterruptHandle` that can cancel a running query on this connection from another thread.
     + fn interrupt_handle() InterruptHandle
-    // Returns whether the database can only be read.
-    + fn is_read_only() bool
+    // Returns whether the database named `name` (default `"main"`) can only be read.
+    + fn is_read_only(name: String ("main")) bool
+    // Loads a native SQLite extension shared library from `path` (with optional C `entry_point` symbol name). Requires `enable_load_extension(true)` first.
+    + fn load_extension(path: String, entry_point: ?String (null)) void !Error
     // Moves to the next row without building a map, and returns false when there is none left. Its columns are read with the `col_*` methods by index, from 0.
     + fn next_row() bool !Error
+    // Runs a statement and returns its first row, or `null` when it answered with none. Ends the statement immediately so no read lock is held.
+    + fn one(sql: String, binds: ?Map[?Value] (null)) ?Map[Value] !Error
     // Opens a BLOB column on row `rowid` for incremental streaming I/O without loading the entire value into memory.
     + fn open_blob(table: String, column: String, rowid: int, writable: bool (false), db_name: String ("main")) Blob !Error
     // Prepares a statement to run many times, with other values each time.
     + fn prepare(sql: String) Statement !Error
+    // Registers a SQL profile callback (`SQLITE_TRACE_PROFILE`) invoked with `(sql, elapsed_ns)` when each statement finishes. Works alongside `trace`. Passing `null` disables it.
+    + fn profile(handler: ?fn(String, uint)()) void !Error
     // Registers a progress callback invoked roughly every `steps` SQLite virtual machine instructions while a statement runs.
     + fn progress_handler(steps: uint, handler: ?fn()(bool)) void !Error
     // Runs one statement. Rows, if any, are read with `fetch_row`, `fetch_one`, `fetch_all` or `fetch_value`.
     + fn query(sql: String, binds: ?Map[?Value] (null)) void !Error
     // Forgets a savepoint, keeping everything that was done since.
     + fn release(name: String) void !Error
+    // Releases as much non-essential memory (such as clean cache pages) held by this connection as possible.
+    + fn release_memory() void !Error
     // Removes an aggregate function that was registered with `create_aggregate`.
     + fn remove_aggregate(name: String, arg_count: int) void !Error
+    // Removes the authorizer installed with `set_authorizer`.
+    + fn remove_authorizer() void !Error
     // Removes a collation that was registered with `create_collation` or `create_collation_bytes`.
     + fn remove_collation(name: String) void !Error
+    // Removes the hook set with `commit_hook`.
+    + fn remove_commit_hook() void
     // Removes a function that was registered with `create_function`.
     + fn remove_function(name: String, arg_count: int) void !Error
+    // Removes the SQL profile callback set with `profile`.
+    + fn remove_profile() void
+    // Removes the hook set with `rollback_hook`.
+    + fn remove_rollback_hook() void
+    // Removes the SQL trace callback set with `trace`.
+    + fn remove_trace() void
+    // Removes the hook set with `update_hook`.
+    + fn remove_update_hook() void
     // Removes the hook set with `wal_hook`. The automatic checkpoint stays off until `set_wal_autocheckpoint` turns it on again.
     + fn remove_wal_hook() void
+    // Removes a window function that was registered with `create_window_function`.
+    + fn remove_window_function(name: String, arg_count: int) void !Error
     // Rolls the open transaction back.
     + fn rollback() void !Error
+    // Registers a callback invoked whenever a transaction is rolled back. Passing `null` removes the hook.
+    + fn rollback_hook(handler: ?fn()()) void !Error
     // Rolls back to a savepoint, keeping the transaction itself open.
     + fn rollback_to(name: String) void !Error
     // Runs a statement that reads no rows, such as an `INSERT`, stepping through any produced rows (such as `RETURNING`), and returns how many rows it changed.
@@ -433,6 +592,12 @@ The pages in the WAL.
     + fn savepoint(name: String) void !Error
     // Runs a statement and returns the rows it answered with, in one call.
     + fn select(sql: String, binds: ?Map[?Value] (null)) Array[Map[Value]] !Error
+    // Serializes database schema `db_name` (default `"main"`) into raw SQLite database file bytes.
+    + fn serialize(db_name: String ("main")) String !Error
+    // Appends the serialized bytes of database schema `db_name` (default `"main"`) directly into `out` and returns the number of bytes written.
+    + fn serialize_into(out: ByteBuffer, db_name: String ("main")) uint !Error
+    // Installs a SQL compile-time authorizer (`sqlite3_set_authorizer`).
+    + fn set_authorizer(handler: ?fn(AuthAction, String, String, String, String)(AuthDecision)) void !Error
     // Sets how long statements wait for another connection to release a lock, in milliseconds, before throwing `busy`. Setting 0 disables waiting.
     + fn set_busy_timeout(ms: uint) void !Error
     // Sets the SQLite run-time `limit` on this connection to `value` and returns its previous value.
@@ -441,16 +606,30 @@ The pages in the WAL.
     + fn set_pragma(name: String, value: String) void !Error
     // Sets after how many pages in the WAL a commit checkpoints it; 0 turns the automatic checkpoint off, so that only `checkpoint` does it. SQLite's default is 1000.
     + fn set_wal_autocheckpoint(pages: uint) void !Error
+    // Returns schema metadata for `table.column` (optionally in schema `db_name`), throwing `syntax` when the table or column does not exist.
+    + fn table_column_metadata(table: String, column: String, db_name: ?String (null)) ColumnMetadata !Error
     // Returns the total number of rows inserted, updated or deleted since this connection was opened.
     + fn total_changes() uint
+    // Registers a SQL trace callback (`SQLITE_TRACE_STMT`) invoked with the expanded SQL text whenever a statement starts running. Works alongside `profile`. Passing `null` disables it.
+    + fn trace(handler: ?fn(String)()) void !Error
     // Runs `body` inside a transaction, committing on success and rolling back automatically if `body` or `commit` throws an error.
-    + fn transaction(body: fn()(!Error), immediate: bool (false)) void !Error
+    + fn transaction(body: local fn()(!Error), immediate: bool (false)) void !Error
+    // Returns the transaction state (`none`, `read`, or `write`) of schema `db_name` (or the highest state across all attached schemas when `db_name` is `null`).
+    + fn txn_state(db_name: ?String (null)) TxnState
+    // Registers a callback invoked whenever a row is inserted, updated, or deleted in a rowid table: `handler(op, db_name, table, rowid)`. Passing `null` removes the hook.
+    + fn update_hook(handler: ?fn(UpdateOp, String, String, int)()) void !Error
+    // Rebuilds the database (or `schema` when given) in place to reclaim unused space.
+    + fn vacuum(schema: ?String (null)) void !Error
+    // Writes a compacted, defragmented copy of the database to `path` using `VACUUM INTO`. The target file must not already exist.
+    + fn vacuum_into(path: String) void !Error
     // Runs a statement that answers with one value, and returns it.
     + fn value(sql: String, binds: ?Map[?Value] (null)) Value !Error
     // Calls `handler` after every commit to the WAL, with the number of pages the WAL then holds. That is the moment to tell a checkpoint thread that the WAL grew past a limit.
     + fn wal_hook(handler: fn(uint)()) void !Error
     // Runs `body` inside a named savepoint, releasing it on success and rolling back to and releasing it automatically if `body` throws an error.
-    + fn with_savepoint(name: String, body: fn()(!Error)) void !Error
+    + fn with_savepoint(name: String, body: local fn()(!Error)) void !Error
+    // Runs `body` inside a transaction with `mode` (`deferred`, `immediate`, or `exclusive`). When called while a transaction is already active, automatically uses a nested savepoint so transactional helpers compose safely.
+    + fn with_transaction(body: local fn()(!Error), mode: TransactionMode (TransactionMode.deferred)) void !Error
 }
 ```
 
@@ -531,6 +710,11 @@ at `path` is overwritten.
 db.backup_to("backup-" + time.DateTime.now().format("Y-m-d") + ".db") ! panic("%{E.message}")
 ```
 
+#### backup_to_connection
+
+Copies this database directly into an already-open destination `Connection` (for example
+between two `:memory:` databases or from a file connection into an open `:memory:` snapshot).
+
 #### begin
 
 Starts a transaction.
@@ -538,6 +722,10 @@ Starts a transaction.
 `immediate` takes the write lock at once instead of at the first write, which is what a
 transaction that reads a value and then writes it back wants: without it, two such
 transactions can both read, and the second one to write is thrown out with `busy`.
+
+#### begin_with
+
+Starts a transaction with an explicit locking mode (`deferred`, `immediate`, or `exclusive`).
 
 #### bind
 
@@ -549,6 +737,10 @@ ignored, so settings that every query shares can be bound once.
 #### bindv
 
 Binds a value to the next `?` placeholder of the next query.
+
+#### changes
+
+Returns the number of rows modified by the most recent `INSERT`, `UPDATE`, or `DELETE`.
 
 #### checkpoint
 
@@ -586,6 +778,10 @@ Returns column `index` as a bool, like `Value.to_bool`.
 #### col_bool_or_null
 
 Like `col_bool`, but null for NULL.
+
+#### col_bytes
+
+Returns the size in bytes of column `index` of the current row (0 for NULL or missing).
 
 #### col_bytes_into
 
@@ -666,6 +862,17 @@ the query is finished.
 #### commit
 
 Commits the open transaction.
+
+#### commit_hook
+
+Registers a callback invoked before a transaction commits.
+
+Return `true` to allow the commit, or `false` to turn the commit into a rollback
+(causing the commit to throw `Error.constraint`). Passing `null` removes the hook.
+
+#### configure_pragmas
+
+Applies one or more pragma settings to this open connection.
 
 #### create_aggregate
 
@@ -749,10 +956,39 @@ let slug = db.value("SELECT slugify(title) FROM posts WHERE id = 1") ! panic("%{
 The handler runs while the query runs, on the same thread, so it may not use the
 connection it was registered on.
 
+#### create_window_function
+
+Registers a SQL window function usable with `OVER (...)` (and also as a regular aggregate).
+
+`new_state` creates a `WindowAggregate` per partition. `arg_count` is the argument count or
+`-1` for variadic.
+
 #### db_filename
 
 Returns the file path of the database named `name` (default `"main"`), or `""` when the
 connection is closed, in-memory, temporary, or has no database with that name.
+
+#### deserialize
+
+Replaces database schema `db_name` (default `"main"`) on this connection with an in-memory
+database loaded from raw SQLite image bytes `data`.
+
+Pass `read_only: true` to prevent writes to the loaded database. WAL header version bytes
+(offsets 18 and 19) are automatically normalized to legacy rollback format so snapshots
+serialized from WAL-mode databases load cleanly into memory.
+
+#### each_row
+
+Zero-allocation streaming query: runs `sql` and calls `body(this)` for every row so the
+caller can read columns directly with `col_int`, `col_view`, etc. Return `false` from
+`body` to stop early. Always finishes the statement on exit and returns the row count.
+
+#### enable_load_extension
+
+Enables or disables loading native SQLite extensions on this connection.
+
+Disabled by default for security. Call `enable_load_extension(true)` before
+`load_extension`, and optionally `enable_load_extension(false)` afterwards.
 
 #### exec
 
@@ -839,7 +1075,12 @@ connection from another thread.
 
 #### is_read_only
 
-Returns whether the database can only be read.
+Returns whether the database named `name` (default `"main"`) can only be read.
+
+#### load_extension
+
+Loads a native SQLite extension shared library from `path` (with optional C `entry_point`
+symbol name). Requires `enable_load_extension(true)` first.
 
 #### next_row
 
@@ -854,6 +1095,11 @@ while db.next_row() ! panic("%{E.message}") {
     let email = db.col_string_or_null(2)
 }
 ```
+
+#### one
+
+Runs a statement and returns its first row, or `null` when it answered with none.
+Ends the statement immediately so no read lock is held.
 
 #### open_blob
 
@@ -875,6 +1121,11 @@ let find = db.prepare("SELECT * FROM users WHERE id = :id") ! panic("%{E.message
 defer find.close()
 let users = find.select(.{ "id" => 1 }) ! panic("%{E.message}")
 ```
+
+#### profile
+
+Registers a SQL profile callback (`SQLITE_TRACE_PROFILE`) invoked with `(sql, elapsed_ns)`
+when each statement finishes. Works alongside `trace`. Passing `null` disables it.
 
 #### progress_handler
 
@@ -912,27 +1163,65 @@ let users = db.fetch_all() ! panic("%{E.message}")
 
 Forgets a savepoint, keeping everything that was done since.
 
+#### release_memory
+
+Releases as much non-essential memory (such as clean cache pages) held by this connection
+as possible.
+
 #### remove_aggregate
 
 Removes an aggregate function that was registered with `create_aggregate`.
+
+#### remove_authorizer
+
+Removes the authorizer installed with `set_authorizer`.
 
 #### remove_collation
 
 Removes a collation that was registered with `create_collation` or
 `create_collation_bytes`.
 
+#### remove_commit_hook
+
+Removes the hook set with `commit_hook`.
+
 #### remove_function
 
 Removes a function that was registered with `create_function`.
+
+#### remove_profile
+
+Removes the SQL profile callback set with `profile`.
+
+#### remove_rollback_hook
+
+Removes the hook set with `rollback_hook`.
+
+#### remove_trace
+
+Removes the SQL trace callback set with `trace`.
+
+#### remove_update_hook
+
+Removes the hook set with `update_hook`.
 
 #### remove_wal_hook
 
 Removes the hook set with `wal_hook`. The automatic checkpoint stays off until
 `set_wal_autocheckpoint` turns it on again.
 
+#### remove_window_function
+
+Removes a window function that was registered with `create_window_function`.
+
 #### rollback
 
 Rolls the open transaction back.
+
+#### rollback_hook
+
+Registers a callback invoked whenever a transaction is rolled back. Passing `null` removes
+the hook.
 
 #### rollback_to
 
@@ -950,6 +1239,26 @@ Names a point inside a transaction that can be rolled back to on its own.
 #### select
 
 Runs a statement and returns the rows it answered with, in one call.
+
+#### serialize
+
+Serializes database schema `db_name` (default `"main"`) into raw SQLite database file bytes.
+
+Useful for snapshotting an `:memory:` database, shipping test fixtures, or transferring a
+compact database image over the network.
+
+#### serialize_into
+
+Appends the serialized bytes of database schema `db_name` (default `"main"`) directly into
+`out` and returns the number of bytes written.
+
+#### set_authorizer
+
+Installs a SQL compile-time authorizer (`sqlite3_set_authorizer`).
+
+Called during statement preparation with `(action, arg1, arg2, db_name, trigger_or_view)`.
+Clears the statement cache so previously prepared statements cannot bypass the new policy.
+Passing `null` removes the authorizer.
 
 #### set_busy_timeout
 
@@ -980,10 +1289,20 @@ checkpoint off, so that only `checkpoint` does it. SQLite's default is 1000.
 SQLite does this with the WAL hook, so this removes a hook set with `wal_hook`, and
 `wal_hook` turns the automatic checkpoint off.
 
+#### table_column_metadata
+
+Returns schema metadata for `table.column` (optionally in schema `db_name`), throwing
+`syntax` when the table or column does not exist.
+
 #### total_changes
 
 Returns the total number of rows inserted, updated or deleted since this connection was
 opened.
+
+#### trace
+
+Registers a SQL trace callback (`SQLITE_TRACE_STMT`) invoked with the expanded SQL text
+whenever a statement starts running. Works alongside `profile`. Passing `null` disables it.
 
 #### transaction
 
@@ -996,6 +1315,27 @@ db.transaction(fn() !sqlite.Error {
     db.run("UPDATE accounts SET balance = balance + 10 WHERE id = 2") !>
 }, true) ! panic("%{E.message}")
 ```
+
+#### txn_state
+
+Returns the transaction state (`none`, `read`, or `write`) of schema `db_name` (or the
+highest state across all attached schemas when `db_name` is `null`).
+
+#### update_hook
+
+Registers a callback invoked whenever a row is inserted, updated, or deleted in a rowid
+table: `handler(op, db_name, table, rowid)`. Passing `null` removes the hook.
+
+The handler runs inside the statement and must not modify the connection.
+
+#### vacuum
+
+Rebuilds the database (or `schema` when given) in place to reclaim unused space.
+
+#### vacuum_into
+
+Writes a compacted, defragmented copy of the database to `path` using `VACUUM INTO`.
+The target file must not already exist.
 
 #### value
 
@@ -1024,6 +1364,12 @@ db.wal_hook(fn(pages: uint) {
 
 Runs `body` inside a named savepoint, releasing it on success and rolling back to and
 releasing it automatically if `body` throws an error.
+
+#### with_transaction
+
+Runs `body` inside a transaction with `mode` (`deferred`, `immediate`, or `exclusive`).
+When called while a transaction is already active, automatically uses a nested savepoint
+so transactional helpers compose safely.
 
 ```js
 // Thrown by every operation of this package.
@@ -1107,20 +1453,35 @@ Returns whether the underlying connection has been closed.
 + class OpenOptions {
     // How long a statement waits for another connection to let go of the database, in milliseconds, before it throws `busy`.
     + busy_timeout_ms: uint
+    // Page cache size (`PRAGMA cache_size`); negative values specify KiB (e.g. `-64000`).
+    + cache_size: ?int
     // Creates the database when the file does not exist yet.
     + create: bool
     // Whether foreign keys are enforced. SQLite leaves them off; this package turns them on, since a foreign key that is not enforced is usually a surprise.
     + foreign_keys: bool
     // The journal mode to set. Left alone for a database in memory or opened read-only.
     + journal: Journal
+    // Opens the database as an in-memory database (`SQLITE_OPEN_MEMORY`).
+    + memory: bool
+    // Memory-mapped I/O limit in bytes (`PRAGMA mmap_size`). Ignored for in-memory databases.
+    + mmap_size: ?uint
+    // Refuses to open a symbolic link (`SQLITE_OPEN_NOFOLLOW`).
+    + nofollow: bool
     // Opens the database for reading only. Writing then throws `readonly`.
     + read_only: bool
+    // Enables SQLite shared-cache mode (`SQLITE_OPEN_SHAREDCACHE`).
+    + shared_cache: bool
     // The `PRAGMA synchronous` level to set. Left alone for a database in memory, opened read-only, or when set to `Synchronous.keep`.
     + synchronous: Synchronous
+    // Where temporary tables are stored (`PRAGMA temp_store`).
+    + temp_store: TempStore
     // Whether the path may be a `file:` URI with settings of its own.
     + uri: bool
     // After how many pages in the WAL a commit checkpoints it, see `Connection.set_wal_autocheckpoint`; 0 turns that off. Null keeps SQLite's 1000.
     + wal_autocheckpoint: ?uint
+
+    // Returns production-tuned WAL open options: WAL journal, `synchronous = NORMAL`, `foreign_keys = ON`, `temp_store = MEMORY`, ~64 MiB page cache (`-64000`), and 256 MiB mmap.
+    + static fn wal(busy_timeout_ms: uint (5000)) OpenOptions
 }
 ```
 
@@ -1132,6 +1493,10 @@ The settings a database is opened with.
 
 How long a statement waits for another connection to let go of the database, in
 milliseconds, before it throws `busy`.
+
+#### cache_size
+
+Page cache size (`PRAGMA cache_size`); negative values specify KiB (e.g. `-64000`).
 
 #### create
 
@@ -1146,14 +1511,34 @@ since a foreign key that is not enforced is usually a surprise.
 
 The journal mode to set. Left alone for a database in memory or opened read-only.
 
+#### memory
+
+Opens the database as an in-memory database (`SQLITE_OPEN_MEMORY`).
+
+#### mmap_size
+
+Memory-mapped I/O limit in bytes (`PRAGMA mmap_size`). Ignored for in-memory databases.
+
+#### nofollow
+
+Refuses to open a symbolic link (`SQLITE_OPEN_NOFOLLOW`).
+
 #### read_only
 
 Opens the database for reading only. Writing then throws `readonly`.
+
+#### shared_cache
+
+Enables SQLite shared-cache mode (`SQLITE_OPEN_SHAREDCACHE`).
 
 #### synchronous
 
 The `PRAGMA synchronous` level to set. Left alone for a database in memory, opened
 read-only, or when set to `Synchronous.keep`.
+
+#### temp_store
+
+Where temporary tables are stored (`PRAGMA temp_store`).
 
 #### uri
 
@@ -1163,6 +1548,86 @@ Whether the path may be a `file:` URI with settings of its own.
 
 After how many pages in the WAL a commit checkpoints it, see
 `Connection.set_wal_autocheckpoint`; 0 turns that off. Null keeps SQLite's 1000.
+
+#### wal
+
+Returns production-tuned WAL open options: WAL journal, `synchronous = NORMAL`,
+`foreign_keys = ON`, `temp_store = MEMORY`, ~64 MiB page cache (`-64000`), and 256 MiB mmap.
+
+```js
+// Pragma settings applied to an open connection by `Connection.configure_pragmas`.
++ class PragmaOptions {
+    // Busy timeout in milliseconds; `null` leaves the current timeout unchanged.
+    + busy_timeout_ms: ?uint
+    // Page cache size (`PRAGMA cache_size`); negative values specify KiB (e.g. `-64000` for ~64 MiB).
+    + cache_size: ?int
+    // Enforces or disables foreign keys; `null` leaves unchanged.
+    + foreign_keys: ?bool
+    // Journal mode to set (`keep` leaves unchanged). Ignored for in-memory or read-only connections.
+    + journal: Journal
+    // Memory-mapped I/O limit in bytes (`PRAGMA mmap_size`); ignored for in-memory connections.
+    + mmap_size: ?uint
+    // Synchronous level (`keep` leaves unchanged). Ignored for in-memory or read-only connections.
+    + synchronous: Synchronous
+    // Where temporary tables are stored (`PRAGMA temp_store`).
+    + temp_store: TempStore
+    // WAL auto-checkpoint threshold in pages; `0` disables automatic checkpoints.
+    + wal_autocheckpoint: ?uint
+}
+```
+
+### PragmaOptions
+
+Pragma settings applied to an open connection by `Connection.configure_pragmas`.
+
+#### busy_timeout_ms
+
+Busy timeout in milliseconds; `null` leaves the current timeout unchanged.
+
+#### cache_size
+
+Page cache size (`PRAGMA cache_size`); negative values specify KiB (e.g. `-64000` for ~64 MiB).
+
+#### foreign_keys
+
+Enforces or disables foreign keys; `null` leaves unchanged.
+
+#### journal
+
+Journal mode to set (`keep` leaves unchanged). Ignored for in-memory or read-only connections.
+
+#### mmap_size
+
+Memory-mapped I/O limit in bytes (`PRAGMA mmap_size`); ignored for in-memory connections.
+
+#### synchronous
+
+Synchronous level (`keep` leaves unchanged). Ignored for in-memory or read-only connections.
+
+#### temp_store
+
+Where temporary tables are stored (`PRAGMA temp_store`).
+
+#### wal_autocheckpoint
+
+WAL auto-checkpoint threshold in pages; `0` disables automatic checkpoints.
+
+```js
+// The rows of one query returned by `sqlite.database`.
++ class SqlRows is Rows, ColumnarRows {
+    + fn close() void
+    + fn column_names() Array[String]
+    + fn next(row: Map[Value]) bool !Error
+    + fn next_values(out: Array[Value]) bool !Error
+}
+```
+
+### SqlRows
+
+The rows of one query returned by `sqlite.database`.
+
+Implements both `sql.Rows` and `sql.ColumnarRows` so `sql.RowScanner[T]` can scan rows by
+column index without allocating or hashing a per-row `Map[sql.Value]`.
 
 ```js
 // A statement prepared once and run as often as needed, made by `Connection.prepare`.
@@ -1192,6 +1657,8 @@ After how many pages in the WAL a commit checkpoints it, see
     + fn bind_text_bytes(index: uint, text: local &[u8]) void
     // Binds a `Value` to placeholder `index`, see `bind`.
     + fn bind_value(index: uint, value: Value) void
+    // Binds a zero-filled BLOB of `size` bytes to placeholder `index` without allocating it in memory — ideal before opening the row with `Connection.open_blob`.
+    + fn bind_zeroblob(index: uint, size: uint) void
     // Resets every bound parameter on this statement back to NULL.
     + fn clear_binds() void
     // Releases the statement. Running it afterwards throws `closed`.
@@ -1202,12 +1669,16 @@ After how many pages in the WAL a commit checkpoints it, see
     + fn column_decltype(index: uint) String
     // Returns the name of result column `index` (0-based), or `""` when out of range.
     + fn column_name(index: uint) String
+    // Runs the statement and streams rows with zero per-row map allocations, invoking `body` for each row (read columns with `col_int`, `col_view`, etc.). Stops early when `body` returns `false`, finishes the statement automatically, and returns how many rows were seen.
+    + fn each_row(body: local fn(Connection)(bool !Error), values: ?Map[?Value] (null)) uint !Error
     // Returns the SQL of this statement with bound parameter values expanded, or `""` when closed.
     + fn expanded_sql() String
     // The `sqlite3_stmt*` of the statement, for calling a SQLite function this package does not wrap. Unsafe: it is invalid once the statement is closed, and stepping or resetting it directly confuses the connection.
     + fn handle() ptr
     // Returns true if the statement makes no direct changes to the database file.
     + fn is_read_only() bool
+    // Runs the statement and returns the first row, or null when there is none. Ends the statement immediately so no read lock is held.
+    + fn one(values: ?Map[?Value] (null)) ?Map[Value] !Error
     // Returns the number of bind parameters in this statement.
     + fn parameter_count() uint
     // Runs the statement with `values` bound to its `:name` placeholders. Rows, if any, are read with `next_row`, `fetch_row`, `fetch_one`, `fetch_all` or `fetch_value` of the connection.
@@ -1304,6 +1775,11 @@ Binds UTF-8 text from a byte slice to placeholder `index` without allocating a `
 
 Binds a `Value` to placeholder `index`, see `bind`.
 
+#### bind_zeroblob
+
+Binds a zero-filled BLOB of `size` bytes to placeholder `index` without allocating it
+in memory — ideal before opening the row with `Connection.open_blob`.
+
 #### clear_binds
 
 Resets every bound parameter on this statement back to NULL.
@@ -1325,6 +1801,12 @@ Returns the declared SQL type of result column `index` (e.g. `"INTEGER"`, `"TEXT
 
 Returns the name of result column `index` (0-based), or `""` when out of range.
 
+#### each_row
+
+Runs the statement and streams rows with zero per-row map allocations, invoking `body`
+for each row (read columns with `col_int`, `col_view`, etc.). Stops early when `body`
+returns `false`, finishes the statement automatically, and returns how many rows were seen.
+
 #### expanded_sql
 
 Returns the SQL of this statement with bound parameter values expanded, or `""` when
@@ -1339,6 +1821,11 @@ directly confuses the connection.
 #### is_read_only
 
 Returns true if the statement makes no direct changes to the database file.
+
+#### one
+
+Runs the statement and returns the first row, or null when there is none.
+Ends the statement immediately so no read lock is held.
 
 #### parameter_count
 
@@ -1516,3 +2003,41 @@ Returns the value as an unsigned integer; negative numbers become 0.
 #### to_uint_or_null
 
 Like `to_uint`, but null for NULL.
+
+```js
+// What a SQL window function does over a sliding frame of rows (`OVER (...)`).
++ interface WindowAggregate {
+    // Returns the final value when the partition ends.
+    + fn finish() Value !Error
+    // Removes one row leaving the sliding window frame.
+    + fn inverse(args: Array[Value]) void !Error
+    // Adds one row entering the window frame.
+    + fn step(args: Array[Value]) void !Error
+    // Returns the current value of the window frame without destroying state.
+    + fn value() Value !Error
+}
+```
+
+### WindowAggregate
+
+What a SQL window function does over a sliding frame of rows (`OVER (...)`).
+
+`step` adds a row entering the frame, `inverse` removes a row leaving the frame, `value`
+returns the current frame's result without resetting state, and `finish` returns the final
+result for the partition.
+
+#### finish
+
+Returns the final value when the partition ends.
+
+#### inverse
+
+Removes one row leaving the sliding window frame.
+
+#### step
+
+Adds one row entering the window frame.
+
+#### value
+
+Returns the current value of the window frame without destroying state.

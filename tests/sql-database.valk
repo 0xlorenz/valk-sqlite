@@ -512,3 +512,88 @@ test "valk-sql: lists and where forms against SQLite" {
     let liked = db.select("count(*) AS n").from("items").where("name", "like", "item 1%").where("gone", "!=", null).value() ! { assert(false) return }
     assert(liked.to_int() == 555)
 }
+
+test "valk-sql 0.5.4: ColumnarRows with RowScanner, scalar, and with_tx" {
+    let con = memory() ! { assert(false) return }
+    let db = sqlite.database(con)
+    defer db.close()
+    db.exec("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, views INTEGER, published INTEGER)") ! { assert(false) return }
+    db.exec("INSERT INTO posts (title, views, published) VALUES ('alpha', 10, 1), ('beta', 20, 0), ('gamma', 30, 1)") ! { assert(false) return }
+
+    let scanner = sql.RowScanner[SqlPost].new(.{ "published" })
+
+    // ColumnarRows: scan_columnar_all via sqlite.as_columnar
+    let rows = db.query("SELECT id, title, views, published FROM posts ORDER BY id") ! { println(E.message) assert(false) return }
+    let cr = sqlite.as_columnar(rows)
+    assert(isset(cr))
+    if isset(cr) {
+        let cols = cr.column_names()
+        assert(cols.length == 4)
+        assert((cols.get(1) ! "") == "title")
+        let posts = scanner.scan_columnar_all(cr) ! { println(E.message) assert(false) return }
+        assert(posts.length == 3)
+        let p0 = posts.get(0) ! { assert(false) return }
+        let p1 = posts.get(1) ! { assert(false) return }
+        let p2 = posts.get(2) ! { assert(false) return }
+        assert(p0.id == 1 && p0.title == "alpha" && p0.views == 10 && p0.published)
+        assert(p1.id == 2 && p1.title == "beta" && p1.views == 20 && !p1.published)
+        assert(p2.id == 3 && p2.title == "gamma" && p2.views == 30 && p2.published)
+    }
+
+    // ColumnarRows: scan_columnar_optional (hit & miss) and each_columnar_row via match sqlite.SqlRows
+    let rows2 = db.query("SELECT id, title, views, published FROM posts WHERE id = 2") ! { assert(false) return }
+    match rows2 {
+        sqlite.SqlRows as cr2 => {
+            let one = scanner.scan_columnar_optional(cr2) ! { println(E.message) assert(false) return }
+            assert(isset(one))
+            if isset(one) : assert(one.title == "beta" && !one.published)
+        }
+        default => { assert(false) }
+    }
+
+    let rows_empty = db.query("SELECT id, title, views, published FROM posts WHERE id = 999") ! { assert(false) return }
+    let cr_empty = sqlite.as_columnar(rows_empty)
+    assert(isset(cr_empty))
+    if isset(cr_empty) {
+        assert(cr_empty.column_names().length == 4)
+        let none = scanner.scan_columnar_optional(cr_empty) ! { assert(false) return }
+        assert(!isset(none))
+    }
+
+    let rows3 = db.query("SELECT id, title, views, published FROM posts ORDER BY id") ! { assert(false) return }
+    let cr3 = sqlite.as_columnar(rows3)
+    assert(isset(cr3))
+    if isset(cr3) {
+        let titles: Array[String] = .{}
+        let seen = scanner.each_columnar_row(cr3, fn(post: SqlPost) bool !sql.Error {
+            titles.append(post.title)
+            return titles.length < 2
+        }) ! { println(E.message) assert(false) return }
+        assert(seen == 2)
+        assert((titles.get(0) ! "") == "alpha" && (titles.get(1) ! "") == "beta")
+    }
+
+    // ColumnarRows detects connection takeover by another statement
+    let taken = db.query("SELECT id, title, views, published FROM posts ORDER BY id") ! { assert(false) return }
+    db.exec("INSERT INTO posts (title, views, published) VALUES ('delta', 40, 1)") ! { assert(false) return }
+    let cr_taken = sqlite.as_columnar(taken)
+    assert(isset(cr_taken))
+    if isset(cr_taken) {
+        assert(cr_taken.column_names().length == 0)
+        let vals: Array[sql.Value] = .{}
+        let takeover_err = false
+        cr_taken.next_values(vals) ! { takeover_err = E is .error }
+        assert(takeover_err)
+    }
+
+    // valk-sql 0.5.4 scalar & with_tx with nested savepoint
+    assert((db.scalar[int]("SELECT count(*) FROM posts") ! { assert(false) return }) == 4)
+    db.with_tx(fn(tx: sql.Tx) !sql.Error {
+        tx.exec("INSERT INTO posts (title, views, published) VALUES ('eps', 50, 1)") !>
+        db.with_tx(fn(inner: sql.Tx) !sql.Error {
+            inner.exec("INSERT INTO posts (title, views, published) VALUES ('bad', 0, 0)") !>
+            throw .error("rollback inner", "", "")
+        }) ! {}
+    }, .{ immediate: true }) ! { println(E.message) assert(false) return }
+    assert((db.scalar[int]("SELECT count(*) FROM posts") ! { assert(false) return }) == 5)
+}

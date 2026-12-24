@@ -19,6 +19,15 @@ use sql
     return sql.Db.new(SqlDriver { con: con })
 }
 
+/// Unwraps a `sql.Rows` returned by `sqlite.database` as `sql.ColumnarRows` for zero-map
+/// `sql.RowScanner[T]` scanning, or returns `null` if `rows` came from another driver.
++ fn as_columnar(rows: sql.Rows) ?sql.ColumnarRows {
+    match rows {
+        SqlRows as cr => return cr
+        default => return null
+    }
+}
+
 // The connection behind a `sql.Db`
 class SqlDriver is sql.Driver {
     con: Connection
@@ -72,15 +81,20 @@ class SqlDriver is sql.Driver {
     }
 }
 
-// The rows of one query, read through the connection that is running it.
-//
-// The columns are read straight from the statement into `sql.Value`s, rather than into this
-// package's own values first: a row then costs one map instead of two.
-class SqlRows is sql.Rows {
+/// The rows of one query returned by `sqlite.database`.
+///
+/// Implements both `sql.Rows` and `sql.ColumnarRows` so `sql.RowScanner[T]` can scan rows by
+/// column index without allocating or hashing a per-row `Map[sql.Value]`.
++ class SqlRows is sql.Rows, sql.ColumnarRows {
     con: Connection
     // The statement these rows belong to. A connection runs one statement at a time, so a
     // second one leaves these rows with nothing to read, which is worth saying out loud.
     serial: uint (0)
+
+    + fn column_names() Array[String] {
+        if this.con.query_serial != this.serial : return Array[String]{}
+        return this.con.column_names
+    }
 
     + fn next(row: Map[sql.Value]) bool !sql.Error {
         let con = this.con
@@ -94,6 +108,18 @@ class SqlRows is sql.Rows {
         return con.fetch_sql_row(row) ! throw to_sql_error(E, "")
     }
 
+    + fn next_values(out: Array[sql.Value]) bool !sql.Error {
+        let con = this.con
+        if con.query_serial != this.serial {
+            throw .error(
+                "These rows were dropped because another statement ran on the same connection. Read them to the end first, or walk the query with chunk_by_id, which leaves the connection free between pages.",
+                "",
+                ""
+            )
+        }
+        return con.fetch_sql_values(out) ! throw to_sql_error(E, "")
+    }
+
     + fn close() {
         if this.con.query_serial != this.serial : return
         this.con.stop()
@@ -103,6 +129,7 @@ class SqlRows is sql.Rows {
 extend Connection {
     // The same as `fetch_row`, filling `sql.Value`s
     fn fetch_sql_row(row: Map[sql.Value]) bool !Error {
+        this.settle() !>
         if this.state != STATE_ROW : return false
         let statement = this.current
         if !isset(statement) : return false
@@ -113,6 +140,24 @@ extend Connection {
         while i < statement.col_count_val {
             let name = columns.get(i) ! i.to(String)
             @unsafe : row.set(name, read_sql_column(statement.stmt, i.to(i32)))
+            i++
+        }
+        this.affected_rows++
+        this.advance(statement) !>
+        return true
+    }
+
+    // Columnar variant of `fetch_sql_row`, filling values by column index without a map
+    fn fetch_sql_values(out: Array[sql.Value]) bool !Error {
+        this.settle() !>
+        if this.state != STATE_ROW : return false
+        let statement = this.current
+        if !isset(statement) : return false
+
+        out.clear()
+        let i: uint = 0
+        while i < statement.col_count_val {
+            @unsafe : out.append(read_sql_column(statement.stmt, i.to(i32)))
             i++
         }
         this.affected_rows++

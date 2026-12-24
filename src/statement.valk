@@ -70,6 +70,28 @@ value STATE_DONE (2)
         return con.fetch_all() !>
     }
 
+    /// Runs the statement and returns the first row, or null when there is none.
+    /// Ends the statement immediately so no read lock is held.
+    + fn one(values: ?Map[?Value] (null)) ?Map[Value] !Error {
+        let con = this.con
+        con.query_prepared(this, values) !>
+        let row = con.fetch_one() ! {
+            con.stop()
+            throw E
+        }
+        con.stop()
+        return row
+    }
+
+    /// Runs the statement and streams rows with zero per-row map allocations, invoking `body`
+    /// for each row (read columns with `col_int`, `col_view`, etc.). Stops early when `body`
+    /// returns `false`, finishes the statement automatically, and returns how many rows were seen.
+    + fn each_row(body: local fn(Connection)(bool !Error), values: ?Map[?Value] (null)) uint !Error {
+        let con = this.con
+        con.query_prepared(this, values) !>
+        return con.walk_rows(body) !>
+    }
+
     /// Runs the statement and returns the first column of its first row, NULL when there is
     /// none.
     + fn value(values: ?Map[?Value] (null)) Value !Error {
@@ -151,6 +173,12 @@ value STATE_DONE (2)
             let raw = data.length > 0 ? data.data.@cast(ptr) : "".data
             this.bound(index, sqlite3_bind_blob64(this.stmt, i, raw, data.length.to(u64), sqlite_transient()))
         }
+    }
+    /// Binds a zero-filled BLOB of `size` bytes to placeholder `index` without allocating it
+    /// in memory — ideal before opening the row with `Connection.open_blob`.
+    + fn bind_zeroblob(index: uint, size: uint) {
+        let i = this.bind_slot(index) ?? return
+        @unsafe : this.bound(index, sqlite3_bind_zeroblob64(this.stmt, i, size.to(u64)))
     }
     /// Binds NULL to placeholder `index`, see `bind`.
     + fn bind_null(index: uint) {

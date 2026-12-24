@@ -35,6 +35,62 @@
     keep
 }
 
+/// Where SQLite stores temporary tables and indices (`PRAGMA temp_store`).
++ enum TempStore {
+    /// SQLite's compile-time default.
+    default
+    /// Store temporary tables in a file.
+    file
+    /// Store temporary tables in memory.
+    memory
+    /// Leave the current setting unchanged.
+    keep
+}
+
+/// The transaction state of a database schema (`sqlite3_txn_state`).
++ enum TxnState {
+    /// No transaction is currently active.
+    none
+    /// A read transaction is active.
+    read
+    /// A write transaction is active.
+    write
+}
+
+/// Schema metadata for a table column returned by `Connection.table_column_metadata`.
++ class ColumnMetadata {
+    /// Declared SQL type of the column (e.g. `"INTEGER"`, `"TEXT"`), or `""` when untyped.
+    + data_type: String ("")
+    /// Default collation sequence name (e.g. `"BINARY"`, `"NOCASE"`).
+    + collation: String ("")
+    /// Whether the column has a `NOT NULL` constraint.
+    + not_null: bool (false)
+    /// Whether the column is part of the primary key.
+    + primary_key: bool (false)
+    /// Whether the column is `AUTOINCREMENT`.
+    + auto_increment: bool (false)
+}
+
+/// Pragma settings applied to an open connection by `Connection.configure_pragmas`.
++ class PragmaOptions {
+    /// Busy timeout in milliseconds; `null` leaves the current timeout unchanged.
+    + busy_timeout_ms: ?uint (null)
+    /// Enforces or disables foreign keys; `null` leaves unchanged.
+    + foreign_keys: ?bool (null)
+    /// Journal mode to set (`keep` leaves unchanged). Ignored for in-memory or read-only connections.
+    + journal: Journal (Journal.keep)
+    /// Synchronous level (`keep` leaves unchanged). Ignored for in-memory or read-only connections.
+    + synchronous: Synchronous (Synchronous.keep)
+    /// Page cache size (`PRAGMA cache_size`); negative values specify KiB (e.g. `-64000` for ~64 MiB).
+    + cache_size: ?int (null)
+    /// Where temporary tables are stored (`PRAGMA temp_store`).
+    + temp_store: TempStore (TempStore.keep)
+    /// Memory-mapped I/O limit in bytes (`PRAGMA mmap_size`); ignored for in-memory connections.
+    + mmap_size: ?uint (null)
+    /// WAL auto-checkpoint threshold in pages; `0` disables automatic checkpoints.
+    + wal_autocheckpoint: ?uint (null)
+}
+
 /// The settings a database is opened with.
 + class OpenOptions {
     /// Opens the database for reading only. Writing then throws `readonly`.
@@ -54,9 +110,41 @@
     + synchronous: Synchronous (Synchronous.keep)
     /// Whether the path may be a `file:` URI with settings of its own.
     + uri: bool (false)
+    /// Enables SQLite shared-cache mode (`SQLITE_OPEN_SHAREDCACHE`).
+    + shared_cache: bool (false)
+    /// Opens the database as an in-memory database (`SQLITE_OPEN_MEMORY`).
+    + memory: bool (false)
+    /// Refuses to open a symbolic link (`SQLITE_OPEN_NOFOLLOW`).
+    + nofollow: bool (false)
+    /// Page cache size (`PRAGMA cache_size`); negative values specify KiB (e.g. `-64000`).
+    + cache_size: ?int (null)
+    /// Where temporary tables are stored (`PRAGMA temp_store`).
+    + temp_store: TempStore (TempStore.keep)
+    /// Memory-mapped I/O limit in bytes (`PRAGMA mmap_size`). Ignored for in-memory databases.
+    + mmap_size: ?uint (null)
     /// After how many pages in the WAL a commit checkpoints it, see
     /// `Connection.set_wal_autocheckpoint`; 0 turns that off. Null keeps SQLite's 1000.
     + wal_autocheckpoint: ?uint (null)
+
+    /// Returns production-tuned WAL open options: WAL journal, `synchronous = NORMAL`,
+    /// `foreign_keys = ON`, `temp_store = MEMORY`, ~64 MiB page cache (`-64000`), and 256 MiB mmap.
+    + static fn wal(busy_timeout_ms: uint (5000)) OpenOptions {
+        return OpenOptions {
+            busy_timeout_ms: busy_timeout_ms
+            foreign_keys: true
+            journal: Journal.wal
+            synchronous: Synchronous.normal
+            cache_size: -64000
+            temp_store: TempStore.memory
+            mmap_size: 268435456
+        }
+    }
+}
+
+/// Opens a database file with production WAL tuning (`OpenOptions.wal()`): WAL journal,
+/// `synchronous = NORMAL`, `foreign_keys = ON`, `temp_store = MEMORY`, 64 MiB cache, and 256 MiB mmap.
++ fn open_wal(path: String, busy_timeout_ms: uint (5000)) Connection !Error {
+    return open_database(path, OpenOptions.wal(busy_timeout_ms)) !>
 }
 
 /// Opens a database file, creating it when it does not exist.
@@ -84,6 +172,40 @@
     return sqlite3_libversion()
 }
 
+/// Returns whether the linked SQLite library was compiled with `option` (e.g. `"ENABLE_FTS5"`).
++ fn has_compile_option(option: local &[u8]) bool {
+    let len = option.length
+    if len == 0 : return false
+    if len < 128 {
+        let stack: [u8 x 128] = @undefined
+        let i: uint = 0
+        while i < len {
+            stack[i] = option[i]
+            i++
+        }
+        stack[len] = 0
+        return sqlite3_compileoption_used(@ref(stack).@cast(cstring)) != 0
+    }
+    let name: String = ""
+    @unsafe : name = String.copy_from_ptr(option.data.@cast(ptr), len)
+    @unsafe : return sqlite3_compileoption_used(name.data_cstring) != 0
+}
+
+/// Returns whether the linked SQLite library has FTS5 full-text search enabled.
++ fn has_fts5() bool {
+    @unsafe : return sqlite3_compileoption_used("ENABLE_FTS5".data_cstring) != 0
+}
+
+/// Returns whether the linked SQLite library supports JSON functions (built-in since SQLite 3.38,
+/// or compiled with `ENABLE_JSON1`).
++ fn has_json() bool {
+    @unsafe {
+        if sqlite3_compileoption_used("OMIT_JSON".data_cstring) != 0 : return false
+        if sqlite3_compileoption_used("ENABLE_JSON1".data_cstring) != 0 : return true
+    }
+    return version_at_least(3, 38)
+}
+
 fn open_database(path: String, options: OpenOptions) Connection !Error {
     drain_pending_cleanups()
     let flags: i32 = SQLITE_OPEN_NOMUTEX
@@ -93,6 +215,9 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
         if options.create : flags |= SQLITE_OPEN_CREATE
     }
     if options.uri : flags |= SQLITE_OPEN_URI
+    if options.shared_cache : flags |= SQLITE_OPEN_SHAREDCACHE
+    if options.memory : flags |= SQLITE_OPEN_MEMORY
+    if options.nofollow : flags |= SQLITE_OPEN_NOFOLLOW
 
     let handle: ?DB = null
     let code: i32 = 0
@@ -112,7 +237,7 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
     let con = Connection {
         db: handle
         path: path
-        in_memory: is_memory_path(path, options.uri)
+        in_memory: options.memory || is_memory_path(path, options.uri)
     }
     con.init(options) ! {
         con.close()
@@ -171,6 +296,41 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
         if !this.in_memory && !options.read_only && options.synchronous != Synchronous.keep {
             this.exec("PRAGMA synchronous = " + synchronous_name(options.synchronous)) !>
         }
+        let cache = options.cache_size
+        if isset(cache) : this.exec("PRAGMA cache_size = " + cache) !>
+        if options.temp_store != TempStore.keep {
+            this.exec("PRAGMA temp_store = " + temp_store_name(options.temp_store)) !>
+        }
+        let mmap = options.mmap_size
+        if !this.in_memory && isset(mmap) : this.exec("PRAGMA mmap_size = " + mmap) !>
+        let pages = options.wal_autocheckpoint
+        if isset(pages) : this.set_wal_autocheckpoint(pages) !>
+    }
+
+    /// Applies one or more pragma settings to this open connection.
+    + fn configure_pragmas(options: PragmaOptions) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let timeout = options.busy_timeout_ms
+        if isset(timeout) : this.set_busy_timeout(timeout) !>
+        let fk = options.foreign_keys
+        if isset(fk) {
+            let on: bool = fk
+            this.exec(on ? "PRAGMA foreign_keys = ON" : "PRAGMA foreign_keys = OFF") !>
+        }
+        let ro = this.is_read_only()
+        if !this.in_memory && !ro && options.journal != Journal.keep {
+            this.exec("PRAGMA journal_mode = " + journal_name(options.journal)) !>
+        }
+        if !this.in_memory && !ro && options.synchronous != Synchronous.keep {
+            this.exec("PRAGMA synchronous = " + synchronous_name(options.synchronous)) !>
+        }
+        let cache = options.cache_size
+        if isset(cache) : this.exec("PRAGMA cache_size = " + cache) !>
+        if options.temp_store != TempStore.keep {
+            this.exec("PRAGMA temp_store = " + temp_store_name(options.temp_store)) !>
+        }
+        let mmap = options.mmap_size
+        if !this.in_memory && isset(mmap) : this.exec("PRAGMA mmap_size = " + mmap) !>
         let pages = options.wal_autocheckpoint
         if isset(pages) : this.set_wal_autocheckpoint(pages) !>
     }
@@ -246,10 +406,32 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
         @unsafe : return sqlite3_get_autocommit(this.db) == 0
     }
 
-    /// Returns whether the database can only be read.
-    + fn is_read_only() bool {
+    /// Returns the transaction state (`none`, `read`, or `write`) of schema `db_name` (or the
+    /// highest state across all attached schemas when `db_name` is `null`).
+    + fn txn_state(db_name: ?String (null)) TxnState {
+        if this.closed : return TxnState.none
+        let state: i32 = 0
+        @unsafe {
+            let name: ?cstring = isset(db_name) ? db_name.data_cstring : null
+            state = sqlite3_txn_state(this.db, name)
+        }
+        if state == SQLITE_TXN_READ : return TxnState.read
+        if state == SQLITE_TXN_WRITE : return TxnState.write
+        return TxnState.none
+    }
+
+    /// Returns whether the database named `name` (default `"main"`) can only be read.
+    + fn is_read_only(name: String ("main")) bool {
         if this.closed : return true
-        @unsafe : return sqlite3_db_readonly(this.db, "main".data_cstring) == 1
+        @unsafe : return sqlite3_db_readonly(this.db, name.data_cstring) == 1
+    }
+
+    /// Returns the number of rows modified by the most recent `INSERT`, `UPDATE`, or `DELETE`.
+    + fn changes() uint {
+        if this.closed : return 0
+        let count: i32 = 0
+        @unsafe : count = sqlite3_changes(this.db)
+        return count > 0 ? count.to(uint) : 0
     }
 
     /// Returns the total number of rows inserted, updated or deleted since this connection was
@@ -259,6 +441,40 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
         let count: i32 = 0
         @unsafe : count = sqlite3_total_changes(this.db)
         return count > 0 ? count.to(uint) : 0
+    }
+
+    /// Returns schema metadata for `table.column` (optionally in schema `db_name`), throwing
+    /// `syntax` when the table or column does not exist.
+    + fn table_column_metadata(table: String, column: String, db_name: ?String (null)) ColumnMetadata !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let dtype: ?cstring = null
+        let coll: ?cstring = null
+        let not_null: i32 = 0
+        let pk: i32 = 0
+        let autoinc: i32 = 0
+        let code: i32 = 0
+        @unsafe {
+            let schema: ?cstring = isset(db_name) ? db_name.data_cstring : null
+            code = sqlite3_table_column_metadata(this.db, schema, table.data_cstring, column.data_cstring,
+                @ref(dtype), @ref(coll), @ref(not_null), @ref(pk), @ref(autoinc))
+        }
+        if code != SQLITE_OK : this.fail(code, "METADATA " + table + "." + column)
+        return ColumnMetadata {
+            data_type: isset(dtype) ? dtype.to(String) : ""
+            collation: isset(coll) ? coll.to(String) : ""
+            not_null: not_null != 0
+            primary_key: pk != 0
+            auto_increment: autoinc != 0
+        }
+    }
+
+    /// Releases as much non-essential memory (such as clean cache pages) held by this connection
+    /// as possible.
+    + fn release_memory() !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let code: i32 = 0
+        @unsafe : code = sqlite3_db_release_memory(this.db)
+        if code != SQLITE_OK : this.fail(code, "")
     }
 
     /// Returns the file path of the database named `name` (default `"main"`), or `""` when the
@@ -370,6 +586,7 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
         this.open_blobs.clear()
         this.release_wal_hook()
         this.release_progress_handler()
+        this.release_all_hooks()
         this.current = null
         // SQLite invokes xDestroy on every registered function, aggregate and collation here
         @unsafe : sqlite3_close_v2(this.db)
@@ -390,6 +607,7 @@ fn open_database(path: String, options: OpenOptions) Connection !Error {
             queue_cleanup(CLEANUP_PROGRESS, this.progress_handler_id)
             this.progress_handler_id = 0
         }
+        this.detach_hooks_for_gc()
         in_gc_free = true
         @unsafe : sqlite3_close_v2(this.db)
         in_gc_free = false
@@ -521,4 +739,19 @@ fn synchronous_name(sync: Synchronous) String {
     if sync == Synchronous.normal : return "NORMAL"
     if sync == Synchronous.full : return "FULL"
     return "EXTRA"
+}
+
+fn temp_store_name(store: TempStore) String {
+    if store == TempStore.file : return "FILE"
+    if store == TempStore.memory : return "MEMORY"
+    return "DEFAULT"
+}
+
+fn version_at_least(min_major: uint, min_minor: uint) bool {
+    let v = version()
+    let parts = v.split(".")
+    let major = (parts.get(0) ! "0").to_uint() ! 0
+    let minor = (parts.get(1) ! "0").to_uint() ! 0
+    if major != min_major : return major > min_major
+    return minor >= min_minor
 }

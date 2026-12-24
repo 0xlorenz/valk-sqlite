@@ -233,6 +233,45 @@ extend Connection {
         return this.fetch_all() !>
     }
 
+    /// Runs a statement and returns its first row, or `null` when it answered with none.
+    /// Ends the statement immediately so no read lock is held.
+    + fn one(sql: String, binds: ?Map[?Value] (null)) ?Map[Value] !Error {
+        this.query(sql, binds) !>
+        let row = this.fetch_one() ! {
+            this.stop()
+            throw E
+        }
+        this.stop()
+        return row
+    }
+
+    /// Zero-allocation streaming query: runs `sql` and calls `body(this)` for every row so the
+    /// caller can read columns directly with `col_int`, `col_view`, etc. Return `false` from
+    /// `body` to stop early. Always finishes the statement on exit and returns the row count.
+    + fn each_row(sql: String, body: local fn(Connection)(bool !Error), binds: ?Map[?Value] (null)) uint !Error {
+        this.query(sql, binds) !>
+        return this.walk_rows(body) !>
+    }
+
+    fn walk_rows(body: local fn(Connection)(bool !Error)) uint !Error {
+        let seen: uint = 0
+        while true {
+            let has = this.next_row() ! {
+                this.stop()
+                throw E
+            }
+            if !has : break
+            seen++
+            let carry_on = body(this) ! {
+                this.stop()
+                throw E
+            }
+            if !carry_on : break
+        }
+        this.stop()
+        return seen
+    }
+
     /// Runs a statement that answers with one value, and returns it.
     ///
     /// ```valk
@@ -384,12 +423,12 @@ extend Connection {
         while i < count {
             let name = names.get(i) ! ""
             let index = (i + 1).to(i32)
-            if name.length == 0 {
+            if name.length == 0 || name == "?" {
                 if has_pos && next < values.length {
                     let value = values.get(next++) ! break
                     @unsafe : bind_value(stmt, index, value, statement.sql) !>
                 }
-            } else if name != "?" && has_named {
+            } else if has_named {
                 let value = this.named_binds.get(name) ! {
                     i++
                     continue
@@ -501,5 +540,5 @@ fn read_column(stmt: STMT, index: i32) Value {
         if i > 1 : out.write(", ")
         out.write_byte('?')
     }
-    return out.to_string()
+    return out.into_string()
 }

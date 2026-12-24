@@ -110,6 +110,12 @@ value CLEANUP_COLL (3)
 value CLEANUP_BYTE_COLL (4)
 value CLEANUP_WAL (5)
 value CLEANUP_PROGRESS (6)
+value CLEANUP_WINDOW (7)
+value CLEANUP_UPDATE (8)
+value CLEANUP_COMMIT (9)
+value CLEANUP_ROLLBACK (10)
+value CLEANUP_AUTH (11)
+value CLEANUP_TRACE (12)
 
 struct PendingCleanup {
     kind: u8
@@ -145,6 +151,12 @@ fn drain_pending_cleanups() {
         else if kind == CLEANUP_BYTE_COLL : registered_byte_collations.remove(id)
         else if kind == CLEANUP_WAL : wal_hooks.remove(id)
         else if kind == CLEANUP_PROGRESS : progress_handlers.remove(id)
+        else if kind == CLEANUP_WINDOW : registered_windows.remove(id)
+        else if kind == CLEANUP_UPDATE : update_hooks.remove(id)
+        else if kind == CLEANUP_COMMIT : commit_hooks.remove(id)
+        else if kind == CLEANUP_ROLLBACK : rollback_hooks.remove(id)
+        else if kind == CLEANUP_AUTH : authorizers.remove(id)
+        else if kind == CLEANUP_TRACE : trace_hooks.remove(id)
         node = next
     }
 }

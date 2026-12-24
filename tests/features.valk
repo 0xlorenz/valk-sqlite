@@ -1,0 +1,540 @@
+use sqlite
+use valk.fs
+use valk.gc
+
+class MovingSum is sqlite.WindowAggregate {
+    total: int (0)
+    count: uint (0)
+
+    + fn step(args: Array[sqlite.Value]) !sqlite.Error {
+        let v = args.get(0) ! sqlite.Value.null()
+        if !v.is_null() {
+            this.total += v.to_int()
+            this.count++
+        }
+    }
+    + fn inverse(args: Array[sqlite.Value]) !sqlite.Error {
+        let v = args.get(0) ! sqlite.Value.null()
+        if !v.is_null() {
+            this.total -= v.to_int()
+            if this.count > 0 : this.count--
+        }
+    }
+    + fn value() sqlite.Value !sqlite.Error {
+        if this.count == 0 : return sqlite.Value.null()
+        return sqlite.Value.of_int(this.total)
+    }
+    + fn finish() sqlite.Value !sqlite.Error {
+        return this.value() !>
+    }
+}
+
+class FailingWindow is sqlite.WindowAggregate {
+    + fn step(args: Array[sqlite.Value]) !sqlite.Error {
+        throw .error("window step boom", 0, "")
+    }
+    + fn inverse(args: Array[sqlite.Value]) !sqlite.Error {}
+    + fn value() sqlite.Value !sqlite.Error {
+        return sqlite.Value.null()
+    }
+    + fn finish() sqlite.Value !sqlite.Error {
+        return sqlite.Value.null()
+    }
+}
+
+test "Open flags, WAL preset, configure_pragmas, metadata, and compile options" {
+    let path = temp_path("open-wal-preset")
+    let db = sqlite.open_wal(path, 2500) ! { println(E.message) assert(false) return }
+    assert((db.get_pragma("journal_mode") ! "").lower() == "wal")
+    assert((db.get_pragma("synchronous") ! "") == "1")
+    assert((db.get_pragma("foreign_keys") ! "") == "1")
+    assert((db.get_pragma("temp_store") ! "") == "2")
+    assert((db.get_pragma("cache_size") ! "") == "-64000")
+    assert(!db.is_read_only("main"))
+
+    // configure_pragmas updates an open connection
+    db.configure_pragmas(.{
+        busy_timeout_ms: 1000
+        foreign_keys: false
+        cache_size: -8000
+        temp_store: sqlite.TempStore.file
+        wal_autocheckpoint: 500
+    }) ! { println(E.message) assert(false) return }
+    assert((db.get_pragma("foreign_keys") ! "") == "0")
+    assert((db.get_pragma("cache_size") ! "") == "-8000")
+    assert((db.get_pragma("temp_store") ! "") == "1")
+    assert((db.get_pragma("wal_autocheckpoint") ! "") == "500")
+
+    // table_column_metadata, changes, txn_state, release_memory
+    db.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL COLLATE NOCASE, note TEXT)") ! { assert(false) return }
+    let meta_id = db.table_column_metadata("accounts", "id") ! { println(E.message) assert(false) return }
+    assert(meta_id.data_type == "INTEGER" && meta_id.primary_key && meta_id.auto_increment)
+    let meta_email = db.table_column_metadata("accounts", "email", "main") ! { assert(false) return }
+    assert(meta_email.data_type == "TEXT" && meta_email.not_null && meta_email.collation == "NOCASE" && !meta_email.primary_key)
+    let missing_meta = false
+    db.table_column_metadata("accounts", "nope") ! { missing_meta = E is .syntax }
+    assert(missing_meta)
+
+    assert(db.txn_state() == sqlite.TxnState.none)
+    db.run("INSERT INTO accounts (email, note) VALUES ('a@b.c', 'hi'), ('d@e.f', 'yo')") ! { assert(false) return }
+    assert(db.changes() == 2)
+    db.release_memory() ! { assert(false) return }
+    db.close()
+    remove_database(path)
+
+    // SQLITE_OPEN_MEMORY opens an in-memory DB without creating a file on disk
+    let mem_name = temp_path("never-created-on-disk")
+    let m1 = sqlite.open(mem_name, .{ memory: true }) ! { println(E.message) assert(false) return }
+    defer m1.close()
+    assert(m1.in_memory)
+    assert(!fs.exists(mem_name))
+    m1.exec("CREATE TABLE s (v INT)") ! { assert(false) return }
+    m1.run("INSERT INTO s VALUES (77)") ! { assert(false) return }
+    assert((m1.value("SELECT v FROM s") ! { assert(false) return }).to_int() == 77)
+
+    // SQLITE_OPEN_SHAREDCACHE + SQLITE_OPEN_NOFOLLOW on a real file DB
+    let sc_path = temp_path("shared-cache-db")
+    let sc1 = sqlite.open(sc_path, .{ shared_cache: true, nofollow: true }) ! { println(E.message) assert(false) return }
+    sc1.exec("CREATE TABLE s (v INT)") ! { assert(false) return }
+    sc1.run("INSERT INTO s VALUES (88)") ! { assert(false) return }
+    let sc2 = sqlite.open(sc_path, .{ shared_cache: true }) ! { println(E.message) assert(false) return }
+    assert((sc2.value("SELECT v FROM s") ! { assert(false) return }).to_int() == 88)
+    sc2.close()
+    sc1.close()
+    remove_database(sc_path)
+
+    // Compile options, FTS5 and JSON checks
+    assert(sqlite.has_compile_option("THREADSAFE") || sqlite.has_compile_option("THREADSAFE=1") || sqlite.has_compile_option("THREADSAFE=2"))
+    assert(!sqlite.has_compile_option("DEFINITELY_NOT_A_REAL_OPTION_XYZ"))
+    assert(!sqlite.has_compile_option(""))
+    if sqlite.has_json() {
+        assert((m1.value("SELECT json_extract('{\"k\":42}', '$.k')") ! { assert(false) return }).to_int() == 42)
+    }
+    if sqlite.has_fts5() {
+        m1.exec("CREATE VIRTUAL TABLE docs_fts USING fts5(body)") ! { assert(false) return }
+        m1.run("INSERT INTO docs_fts (body) VALUES ('valk sqlite full text search')") ! { assert(false) return }
+        assert((m1.value("SELECT count(*) FROM docs_fts WHERE docs_fts MATCH 'sqlite'") ! { assert(false) return }).to_int() == 1)
+    }
+}
+
+test "Statements: bind_zeroblob, ?NNN binds, col_bytes, one, each_row, Blob.read" {
+    let path = temp_path("streaming-wal")
+    let db = sqlite.open(path, .{ busy_timeout_ms: 50, wal_autocheckpoint: 0 }) ! { assert(false) return }
+    db.exec("CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT, payload BLOB)") ! { assert(false) return }
+
+    // Statement.bind_zeroblob + open_blob write + Blob.read
+    let ins = db.prepare("INSERT INTO files (name, payload) VALUES (?, ?)") ! { assert(false) return }
+    defer ins.close()
+    ins.bind_text(1, "bin.dat")
+    ins.bind_zeroblob(2, 16)
+    ins.run() ! { println(E.message) assert(false) return }
+    let rowid = db.last_insert_id
+
+    let blob = db.open_blob("files", "payload", rowid, true) ! { assert(false) return }
+    assert(blob.size() == 16)
+    blob.write_at(4, "VALK1234") ! { assert(false) return }
+    assert((blob.read(4, 8) ! { assert(false) return }) == "VALK1234")
+    assert((blob.read(12, 100) ! { assert(false) return }).length == 4)
+    assert((blob.read(100, 10) ! { assert(false) return }) == "")
+    assert((blob.read(0, 0) ! { assert(false) return }) == "")
+    blob.close()
+
+    // Numbered ?NNN placeholders with Connection.bindv
+    db.bindv("second")
+    db.bindv("ignored_or_used")
+    let repeated = db.one("SELECT ?1 AS a, ?2 AS b, ?1 AS c") ! { println(E.message) assert(false) return }
+    assert(isset(repeated))
+    if isset(repeated) {
+        assert((repeated["a"] ?? sqlite.Value.null()).to_string() == "second")
+        assert((repeated["b"] ?? sqlite.Value.null()).to_string() == "ignored_or_used")
+        assert((repeated["c"] ?? sqlite.Value.null()).to_string() == "second")
+    }
+
+    // Insert several rows to test col_bytes, one(), and each_row()
+    db.run("INSERT INTO files (name, payload) VALUES ('a', NULL), ('hello', X'01020304'), ('utf8_é', X'')") ! { assert(false) return }
+
+    // col_bytes
+    db.query("SELECT name, payload FROM files ORDER BY id") ! { assert(false) return }
+    assert(db.next_row() ! { assert(false) return })
+    assert(db.col_bytes(0) == 7 && db.col_bytes(1) == 16)
+    assert(db.next_row() ! { assert(false) return })
+    assert(db.col_bytes(0) == 1 && db.col_bytes(1) == 0) // NULL is 0
+    assert(db.next_row() ! { assert(false) return })
+    assert(db.col_bytes(0) == 5 && db.col_bytes(1) == 4)
+    assert(db.next_row() ! { assert(false) return })
+    assert(db.col_bytes(0) == 7 && db.col_bytes(1) == 0) // "utf8_é" is 7 UTF-8 bytes
+    assert(db.col_bytes(99) == 0)
+    db.finish()
+
+    // Connection.one() releases WAL read lock immediately
+    let first = db.one("SELECT id, name FROM files ORDER BY id") ! { assert(false) return }
+    assert(isset(first))
+    if isset(first) : assert((first["name"] ?? sqlite.Value.null()).to_string() == "bin.dat")
+    assert(!reader_holds_wal(path))
+    assert(!isset(db.one("SELECT id FROM files WHERE id = 999") ! { assert(false) return }))
+
+    // Connection.each_row() zero-alloc streaming, early stop, and error cleanup
+    let seen_ids: Array[int] = .{}
+    let count = db.each_row("SELECT id, name FROM files WHERE id >= :min ORDER BY id", fn(row: sqlite.Connection) bool !sqlite.Error {
+        seen_ids.append(row.col_int(0))
+        return seen_ids.length < 2
+    }, .{ "min" => 1 }) ! { println(E.message) assert(false) return }
+    assert(count == 2 && seen_ids.length == 2)
+    assert(!reader_holds_wal(path))
+
+    let cb_err = false
+    db.each_row("SELECT id FROM files ORDER BY id", fn(row: sqlite.Connection) bool !sqlite.Error {
+        throw .error("stop now", 0, "")
+    }) ! { cb_err = E.message == "stop now" }
+    assert(cb_err)
+    assert(!reader_holds_wal(path))
+
+    // Statement.one() and Statement.each_row()
+    let sel = db.prepare("SELECT id, name FROM files WHERE id >= :min ORDER BY id") ! { assert(false) return }
+    defer sel.close()
+    let sone = sel.one(.{ "min" => 3 }) ! { assert(false) return }
+    assert(isset(sone))
+    if isset(sone) : assert((sone["name"] ?? sqlite.Value.null()).to_string() == "hello")
+    assert(!reader_holds_wal(path))
+
+    let s_names: Array[String] = .{}
+    let scount = sel.each_row(fn(row: sqlite.Connection) bool !sqlite.Error {
+        s_names.append(row.col_string(1))
+        return true
+    }, .{ "min" => 3 }) ! { assert(false) return }
+    assert(scount == 2 && (s_names.get(0) ! "") == "hello" && (s_names.get(1) ! "") == "utf8_é")
+    assert(!reader_holds_wal(path))
+
+    db.close()
+    remove_database(path)
+}
+
+test "Transactions: DEFERRED/IMMEDIATE/EXCLUSIVE, txn_state, and nested with_transaction" {
+    let db = memory() ! { assert(false) return }
+    defer db.close()
+    db.exec("CREATE TABLE log (n INTEGER)") ! { assert(false) return }
+
+    // DEFERRED stays TxnState.none until a statement runs
+    db.begin_with(sqlite.TransactionMode.deferred) ! { assert(false) return }
+    assert(db.in_transaction())
+    assert(db.txn_state() == sqlite.TxnState.none)
+    let _ = db.value("SELECT count(*) FROM log") ! { assert(false) return }
+    assert(db.txn_state() == sqlite.TxnState.read)
+    db.run("INSERT INTO log VALUES (1)") ! { assert(false) return }
+    assert(db.txn_state() == sqlite.TxnState.write)
+    db.commit() ! { assert(false) return }
+    assert(db.txn_state() == sqlite.TxnState.none)
+
+    // IMMEDIATE and EXCLUSIVE acquire write lock immediately
+    db.begin_with(sqlite.TransactionMode.immediate) ! { assert(false) return }
+    assert(db.txn_state() == sqlite.TxnState.write)
+    db.rollback() ! { assert(false) return }
+
+    db.begin_with(sqlite.TransactionMode.exclusive) ! { assert(false) return }
+    assert(db.txn_state() == sqlite.TxnState.write)
+    db.commit() ! { assert(false) return }
+
+    // Nested with_transaction uses savepoints automatically
+    db.with_transaction(fn() !sqlite.Error {
+        db.run("INSERT INTO log VALUES (10)") !>
+        db.with_transaction(fn() !sqlite.Error {
+            db.run("INSERT INTO log VALUES (20)") !>
+            db.with_transaction(fn() !sqlite.Error {
+                db.run("INSERT INTO log VALUES (999)") !>
+                throw .error("innermost fail", 0, "")
+            }) ! {}
+        }) !>
+        db.with_transaction(fn() !sqlite.Error {
+            db.run("INSERT INTO log VALUES (30)") !>
+        }) !>
+    }, sqlite.TransactionMode.exclusive) ! { println(E.message) assert(false) return }
+    assert(!db.in_transaction())
+    assert((db.value("SELECT sum(n) FROM log") ! { assert(false) return }).to_int() == 61) // 1 + 10 + 20 + 30
+
+    // Outer failure rolls back everything including committed inner savepoints
+    let outer_err = false
+    db.with_transaction(fn() !sqlite.Error {
+        db.with_transaction(fn() !sqlite.Error {
+            db.run("INSERT INTO log VALUES (500)") !>
+        }) !>
+        throw .error("outer abort", 0, "")
+    }, sqlite.TransactionMode.immediate) ! { outer_err = E.message == "outer abort" }
+    assert(outer_err)
+    assert((db.value("SELECT sum(n) FROM log") ! { assert(false) return }).to_int() == 61)
+}
+
+test "Window functions (create_window_function / remove_window_function)" {
+    let db = memory() ! { assert(false) return }
+    defer db.close()
+    db.exec("CREATE TABLE nums (id INTEGER PRIMARY KEY, grp TEXT, val INTEGER)") ! { assert(false) return }
+    db.run("INSERT INTO nums (grp, val) VALUES ('a', 10), ('a', 20), ('a', 30), ('a', 40), ('b', 5), ('b', 15)") ! { assert(false) return }
+
+    db.create_window_function("moving_sum", 1, fn() sqlite.WindowAggregate {
+        return MovingSum {}
+    }, true) ! { println(E.message) assert(false) return }
+
+    // Sliding 3-row frame exercises step(), value(), inverse(), and finish() across partitions
+    let rows = db.select("SELECT id, grp, moving_sum(val) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS ms FROM nums ORDER BY id") ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(rows.length == 6)
+    // Partition 'a': [10,20]=30, [10,20,30]=60, [20,30,40]=90, [30,40]=70
+    // Partition 'b': [5,15]=20, [5,15]=20
+    assert(((rows.get(0) ! .{})["ms"] ?? sqlite.Value.null()).to_int() == 30)
+    assert(((rows.get(1) ! .{})["ms"] ?? sqlite.Value.null()).to_int() == 60)
+    assert(((rows.get(2) ! .{})["ms"] ?? sqlite.Value.null()).to_int() == 90)
+    assert(((rows.get(3) ! .{})["ms"] ?? sqlite.Value.null()).to_int() == 70)
+    assert(((rows.get(4) ! .{})["ms"] ?? sqlite.Value.null()).to_int() == 20)
+    assert(((rows.get(5) ! .{})["ms"] ?? sqlite.Value.null()).to_int() == 20)
+
+    // Also usable as a plain aggregate and on empty tables
+    assert((db.value("SELECT moving_sum(val) FROM nums") ! { assert(false) return }).to_int() == 120)
+    assert((db.value("SELECT moving_sum(val) FROM nums WHERE 1 = 0") ! { assert(false) return }).is_null())
+
+    // Error propagation
+    db.create_window_function("bad_win", 1, fn() sqlite.WindowAggregate {
+        return FailingWindow {}
+    }) ! { assert(false) return }
+    let win_err = false
+    db.select("SELECT bad_win(val) OVER (ORDER BY id) FROM nums") ! { win_err = E.message.contains("window step boom") }
+    assert(win_err)
+
+    // Remove window function
+    db.remove_window_function("moving_sum", 1) ! { assert(false) return }
+    let gone = false
+    db.query("SELECT moving_sum(val) OVER () FROM nums") ! { gone = E is .syntax }
+    assert(gone)
+
+    // Invalid arg_count throws syntax
+    let bad_arg = false
+    db.create_window_function("nope", 200, fn() sqlite.WindowAggregate { return MovingSum {} }) ! { bad_arg = E is .syntax }
+    assert(bad_arg)
+}
+
+test "Hooks: update_hook, commit_hook, rollback_hook, authorizer, trace, profile, extensions" {
+    let db = memory() ! { assert(false) return }
+    defer db.close()
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, secret TEXT)") ! { assert(false) return }
+
+    // update_hook
+    let events: Array[String] = .{}
+    db.update_hook(fn(op: sqlite.UpdateOp, schema: String, table: String, rowid: int) {
+        let tag = op == sqlite.UpdateOp.insert ? "I" : (op == sqlite.UpdateOp.update ? "U" : "D")
+        events.append(tag + ":" + schema + "." + table + "#" + rowid)
+    }) ! { println(E.message) assert(false) return }
+
+    db.run("INSERT INTO users (name, secret) VALUES ('ada', 's1')") ! { assert(false) return }
+    db.run("UPDATE users SET name = 'Ada' WHERE id = 1") ! { assert(false) return }
+    db.run("DELETE FROM users WHERE id = 1") ! { assert(false) return }
+    assert(events.length == 3)
+    assert((events.get(0) ! "") == "I:main.users#1")
+    assert((events.get(1) ! "") == "U:main.users#1")
+    assert((events.get(2) ! "") == "D:main.users#1")
+
+    db.remove_update_hook()
+    db.run("INSERT INTO users (name, secret) VALUES ('bob', 'top-secret')") ! { assert(false) return }
+    assert(events.length == 3) // no new events after remove
+
+    // commit_hook & rollback_hook
+    let allow_flag = Array[bool]{ true }
+    let commits: Array[uint] = .{}
+    let rollbacks: Array[uint] = .{}
+    db.commit_hook(fn() bool {
+        commits.append(1)
+        return allow_flag.get(0) ! true
+    }) ! { assert(false) return }
+    db.rollback_hook(fn() {
+        rollbacks.append(1)
+    }) ! { assert(false) return }
+
+    db.transaction(fn() !sqlite.Error {
+        db.run("INSERT INTO users (name, secret) VALUES ('cid', 's3')") !>
+    }) ! { assert(false) return }
+    assert(commits.length == 1 && rollbacks.length == 0)
+
+    // Vetoing commit rolls back transaction, throws .constraint, and fires rollback_hook
+    allow_flag.set(0, false) _
+    let vetoed = false
+    db.transaction(fn() !sqlite.Error {
+        db.run("INSERT INTO users (name, secret) VALUES ('vetoed', 's4')") !>
+    }) ! { vetoed = E is .constraint }
+    assert(vetoed)
+    assert(commits.length == 2 && rollbacks.length == 1)
+    assert((db.value("SELECT count(*) FROM users WHERE name = 'vetoed'") ! { assert(false) return }).to_int() == 0)
+
+    // Explicit rollback fires rollback_hook
+    db.begin() ! { assert(false) return }
+    db.run("INSERT INTO users (name, secret) VALUES ('rolled', 's5')") ! { assert(false) return }
+    db.rollback() ! { assert(false) return }
+    assert(rollbacks.length == 2)
+
+    db.remove_commit_hook()
+    db.remove_rollback_hook()
+    db.transaction(fn() !sqlite.Error {
+        db.run("INSERT INTO users (name, secret) VALUES ('ok_now', 's6')") !>
+    }) ! { assert(false) return }
+    assert(commits.length == 2)
+
+    // Authorizer: cache invalidation, deny DELETE, ignore secret column
+    // Prime statement cache BEFORE setting authorizer
+    assert((db.value("SELECT secret FROM users WHERE name = 'bob'") ! { assert(false) return }).to_string() == "top-secret")
+
+    db.set_authorizer(fn(action: sqlite.AuthAction, arg1: String, arg2: String, schema: String, trigger: String) sqlite.AuthDecision {
+        if action == sqlite.AuthAction.delete : return sqlite.AuthDecision.deny
+        if action == sqlite.AuthAction.read && arg1 == "users" && arg2 == "secret" : return sqlite.AuthDecision.ignore
+        return sqlite.AuthDecision.allow
+    }) ! { println(E.message) assert(false) return }
+
+    // Previously cached query is re-authorized and returns NULL for ignored column
+    assert((db.value("SELECT secret FROM users WHERE name = 'bob'") ! { assert(false) return }).is_null())
+    // Allowed columns still work
+    assert((db.value("SELECT name FROM users WHERE name = 'bob'") ! { assert(false) return }).to_string() == "bob")
+    // Denied DELETE throws .readonly (SQLITE_AUTH)
+    let auth_denied = false
+    db.run("DELETE FROM users WHERE name = 'bob'") ! { auth_denied = E is .readonly }
+    assert(auth_denied)
+
+    db.remove_authorizer() ! { assert(false) return }
+    assert((db.value("SELECT secret FROM users WHERE name = 'bob'") ! { assert(false) return }).to_string() == "top-secret")
+
+    // trace & profile working together simultaneously
+    let traced: Array[String] = .{}
+    let profiled: Array[String] = .{}
+    db.trace(fn(sql: String) {
+        traced.append(sql)
+    }) ! { assert(false) return }
+    db.profile(fn(sql: String, elapsed_ns: uint) {
+        profiled.append(sql)
+    }) ! { assert(false) return }
+
+    let _ = db.value("SELECT name FROM users WHERE name = :n", .{ "n" => "bob" }) ! { assert(false) return }
+    assert(traced.length == 1 && (traced.get(0) ! "").contains("'bob'"))
+    assert(profiled.length == 1 && (profiled.get(0) ! "").contains("SELECT name FROM users"))
+
+    // Removing trace keeps profile active
+    db.remove_trace()
+    let _ = db.value("SELECT count(*) FROM users") ! { assert(false) return }
+    assert(traced.length == 1 && profiled.length == 2)
+    db.remove_profile()
+    let _ = db.value("SELECT count(*) FROM users") ! { assert(false) return }
+    assert(profiled.length == 2)
+
+    // Extension loading is disabled by default; enabling & loading bad path returns clean error
+    let ext_blocked = false
+    db.load_extension("/nonexistent_ext_path.so") ! { ext_blocked = true }
+    assert(ext_blocked)
+
+    db.enable_load_extension(true) ! { assert(false) return }
+    let ext_missing = false
+    db.load_extension("/nonexistent_ext_path.so") ! { ext_missing = E.message.length > 0 }
+    assert(ext_missing)
+    db.enable_load_extension(false) ! { assert(false) return }
+
+    // Unclosed connection with all hooks & window functions cleans up safely on GC
+    let drop_hooks = fn() {
+        let tmp = memory() ! return
+        tmp.update_hook(fn(op: sqlite.UpdateOp, s: String, t: String, id: int) {}) _
+        tmp.commit_hook(fn() bool { return true }) _
+        tmp.rollback_hook(fn() {}) _
+        tmp.set_authorizer(fn(a: sqlite.AuthAction, a1: String, a2: String, s: String, tr: String) sqlite.AuthDecision {
+            return sqlite.AuthDecision.allow
+        }) _
+        tmp.trace(fn(sql: String) {}) _
+        tmp.profile(fn(sql: String, ns: uint) {}) _
+        tmp.create_window_function("gc_win", 1, fn() sqlite.WindowAggregate { return MovingSum {} }) _
+    }
+    drop_hooks()
+    gc.collect()
+    gc.collect()
+    let drain_trigger = memory() ! { assert(false) return }
+    drain_trigger.close()
+}
+
+test "Serialize/deserialize snapshots, backup_to_connection, and vacuum_into" {
+    // Serialize/deserialize in-memory DB + serialize_into
+    let src = memory() ! { assert(false) return }
+    defer src.close()
+    src.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)") ! { assert(false) return }
+    src.run("INSERT INTO kv VALUES ('one', '1'), ('two', '2')") ! { assert(false) return }
+
+    let snapshot = src.serialize() ! { println(E.message) assert(false) return }
+    assert(snapshot.length >= 4096)
+
+    let buf = ByteBuffer.new(4096)
+    let written = src.serialize_into(buf) ! { assert(false) return }
+    assert(written == snapshot.length && buf.to_string() == snapshot)
+
+    // Deserialize writable
+    let dst = memory() ! { assert(false) return }
+    defer dst.close()
+    dst.deserialize(snapshot) ! { println(E.message) assert(false) return }
+    assert((dst.value("SELECT v FROM kv WHERE k = 'two'") ! { assert(false) return }).to_string() == "2")
+    dst.run("INSERT INTO kv VALUES ('three', '3')") ! { assert(false) return }
+    assert((dst.value("SELECT count(*) FROM kv") ! { assert(false) return }).to_int() == 3)
+
+    // Deserialize read-only
+    let ro = memory() ! { assert(false) return }
+    defer ro.close()
+    ro.deserialize(buf.view(), "main", true) ! { println(E.message) assert(false) return }
+    assert((ro.value("SELECT count(*) FROM kv") ! { assert(false) return }).to_int() == 2)
+    let ro_err = false
+    ro.run("INSERT INTO kv VALUES ('four', '4')") ! { ro_err = E is .readonly }
+    assert(ro_err)
+
+    // Error paths on deserialize
+    let empty_err = false
+    ro.deserialize("") ! { empty_err = E is .corrupt }
+    assert(empty_err)
+    let temp_err = false
+    dst.deserialize(snapshot, "temp") ! { temp_err = true }
+    assert(temp_err)
+
+    // Serialize a WAL file DB and deserialize cleanly into memory (WAL header normalization)
+    let wal_path = temp_path("ser-wal")
+    let vac_path = temp_path("vac-into-copy")
+    let wdb = sqlite.open(wal_path) ! { assert(false) return }
+    wdb.exec("CREATE TABLE t (n INTEGER)") ! { assert(false) return }
+    wdb.run("INSERT INTO t VALUES (10), (20), (30)") ! { assert(false) return }
+    wdb.checkpoint(sqlite.Checkpoint.truncate) ! { assert(false) return }
+
+    let wal_bytes = wdb.serialize() ! { println(E.message) assert(false) return }
+    let from_wal = memory() ! { assert(false) return }
+    defer from_wal.close()
+    from_wal.deserialize(wal_bytes) ! { println(E.message) assert(false) return }
+    assert((from_wal.value("SELECT sum(n) FROM t") ! { println(E.message) assert(false) return }).to_int() == 60)
+
+    // vacuum_into + vacuum
+    wdb.vacuum_into(vac_path) ! { println(E.message) assert(false) return }
+    assert(fs.exists(vac_path))
+    let vac_db = sqlite.open(vac_path, .{ read_only: true }) ! { assert(false) return }
+    assert((vac_db.value("SELECT sum(n) FROM t") ! { assert(false) return }).to_int() == 60)
+    vac_db.close()
+
+    // vacuum_into fails if target already exists
+    let exists_err = false
+    wdb.vacuum_into(vac_path) ! { exists_err = true }
+    assert(exists_err)
+    wdb.vacuum() ! { assert(false) return }
+    wdb.close()
+    remove_database(wal_path)
+    remove_database(vac_path)
+
+    // backup_to_connection between two :memory: connections
+    let mem_copy = memory() ! { assert(false) return }
+    defer mem_copy.close()
+    let progress_calls: Array[uint] = .{}
+    src.backup_to_connection(mem_copy, .{
+        pages_per_step: 1
+        on_progress: fn(rem: uint, tot: uint) {
+            progress_calls.append(rem)
+        }
+    }) ! { println(E.message) assert(false) return }
+    assert(progress_calls.length >= 1)
+    assert((mem_copy.value("SELECT count(*) FROM kv") ! { assert(false) return }).to_int() == 2)
+
+    let self_err = false
+    src.backup_to_connection(src) ! { self_err = true }
+    assert(self_err)
+}

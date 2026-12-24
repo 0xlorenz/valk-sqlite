@@ -50,6 +50,21 @@
         return to_read
     }
 
+    /// Reads up to `length` bytes starting at `offset` into a new `String`.
+    + fn read(offset: uint, length: uint) String !Error {
+        if this.closed || this.con.closed : throw .closed("The blob is closed", 0, "")
+        if length == 0 : return ""
+        let total = this.size()
+        if offset >= total : return ""
+        let remain = total - offset
+        let to_read = length < remain ? length : remain
+        let buf = ByteBuffer.new(to_read)
+        let view = buf.view_spare(to_read)
+        let n = this.read_into(offset, view) !>
+        buf.skip(n)
+        return buf.into_string()
+    }
+
     /// Reads the entire BLOB into a new `String`.
     + fn read_all() String !Error {
         if this.closed || this.con.closed : throw .closed("The blob is closed", 0, "")

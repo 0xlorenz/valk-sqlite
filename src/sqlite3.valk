@@ -32,7 +32,33 @@ value SQLITE_OPEN_READONLY (0x00000001)
 value SQLITE_OPEN_READWRITE (0x00000002)
 value SQLITE_OPEN_CREATE (0x00000004)
 value SQLITE_OPEN_URI (0x00000040)
+value SQLITE_OPEN_MEMORY (0x00000080)
 value SQLITE_OPEN_NOMUTEX (0x00008000)
+value SQLITE_OPEN_SHAREDCACHE (0x00020000)
+value SQLITE_OPEN_NOFOLLOW (0x01000000)
+
+// Authorizer return codes
+value SQLITE_DENY (1)
+value SQLITE_IGNORE (2)
+
+// Update hook operation codes
+value SQLITE_DELETE (9)
+value SQLITE_INSERT (18)
+value SQLITE_UPDATE (23)
+
+// Trace event masks
+value SQLITE_TRACE_STMT (0x01)
+value SQLITE_TRACE_PROFILE (0x02)
+
+// Transaction states (sqlite3_txn_state)
+value SQLITE_TXN_NONE (0)
+value SQLITE_TXN_READ (1)
+value SQLITE_TXN_WRITE (2)
+
+// Deserialize flags
+value SQLITE_DESERIALIZE_FREEONCLOSE (1)
+value SQLITE_DESERIALIZE_RESIZEABLE (2)
+value SQLITE_DESERIALIZE_READONLY (4)
 
 // Text encoding and function flags
 value SQLITE_UTF8 (1)
@@ -71,6 +97,7 @@ fn clamp_i32(value: uint) i32 {
 }
 
 extern fn sqlite3_libversion() cstring;
+extern fn sqlite3_compileoption_used(opt: cstring) i32;
 extern fn sqlite3_open_v2(filename: cstring, db_out: *?DB, flags: i32, vfs: ?ptr) i32;
 extern fn sqlite3_close_v2(db: DB) i32;
 extern fn sqlite3_errmsg(db: DB) cstring;
@@ -82,10 +109,13 @@ extern fn sqlite3_changes(db: DB) i32;
 extern fn sqlite3_total_changes(db: DB) i32;
 extern fn sqlite3_last_insert_rowid(db: DB) i64;
 extern fn sqlite3_get_autocommit(db: DB) i32;
+extern fn sqlite3_txn_state(db: DB, schema: ?cstring) i32;
 extern fn sqlite3_db_readonly(db: DB, name: cstring) i32;
 extern fn sqlite3_db_filename(db: DB, name: cstring) ?cstring;
+extern fn sqlite3_db_release_memory(db: DB) i32;
 extern fn sqlite3_limit(db: DB, id: i32, new_val: i32) i32;
 extern fn sqlite3_progress_handler(db: DB, n: i32, handler: ?ptr, app: ?ptr);
+extern fn sqlite3_malloc64(bytes: u64) ?ptr;
 extern fn sqlite3_free(p: ?ptr);
 
 extern fn sqlite3_prepare_v2(db: DB, sql: ptr, bytes: i32, stmt_out: *?STMT, tail_out: ?*?ptr) i32;
@@ -94,6 +124,7 @@ extern fn sqlite3_reset(stmt: STMT) i32;
 extern fn sqlite3_clear_bindings(stmt: STMT) i32;
 extern fn sqlite3_step(stmt: STMT) i32;
 extern fn sqlite3_stmt_readonly(stmt: STMT) i32;
+extern fn sqlite3_sql(stmt: STMT) ?cstring;
 extern fn sqlite3_expanded_sql(stmt: STMT) ?cstring;
 
 extern fn sqlite3_bind_parameter_count(stmt: STMT) i32;
@@ -104,6 +135,7 @@ extern fn sqlite3_bind_int64(stmt: STMT, index: i32, value: i64) i32;
 extern fn sqlite3_bind_double(stmt: STMT, index: i32, value: f64) i32;
 extern fn sqlite3_bind_text64(stmt: STMT, index: i32, text: ptr, bytes: u64, free: ?ptr, encoding: u8) i32;
 extern fn sqlite3_bind_blob64(stmt: STMT, index: i32, data: ptr, bytes: u64, free: ?ptr) i32;
+extern fn sqlite3_bind_zeroblob64(stmt: STMT, index: i32, bytes: u64) i32;
 
 extern fn sqlite3_column_count(stmt: STMT) i32;
 extern fn sqlite3_column_name(stmt: STMT, index: i32) ?cstring;
@@ -121,6 +153,7 @@ extern fn sqlite3_backup_remaining(backup: BACKUP) i32;
 extern fn sqlite3_backup_pagecount(backup: BACKUP) i32;
 
 extern fn sqlite3_create_function_v2(db: DB, name: cstring, args: i32, encoding: i32, app: ?ptr, func: ?ptr, step: ?ptr, final: ?ptr, destroy: ?ptr) i32;
+extern fn sqlite3_create_window_function(db: DB, name: cstring, args: i32, encoding: i32, app: ?ptr, step: ?ptr, final: ?ptr, value: ?ptr, inverse: ?ptr, destroy: ?ptr) i32;
 extern fn sqlite3_user_data(context: CONTEXT) ?ptr;
 
 extern fn sqlite3_value_type(value: VALUE) i32;
@@ -149,3 +182,17 @@ extern fn sqlite3_blob_bytes(blob: BLOB) i32;
 extern fn sqlite3_blob_read(blob: BLOB, z: ptr, n: i32, offset: i32) i32;
 extern fn sqlite3_blob_write(blob: BLOB, z: ptr, n: i32, offset: i32) i32;
 extern fn sqlite3_blob_reopen(blob: BLOB, rowid: i64) i32;
+
+extern fn sqlite3_update_hook(db: DB, callback: ?ptr, app: ?ptr) ?ptr;
+extern fn sqlite3_commit_hook(db: DB, callback: ?ptr, app: ?ptr) ?ptr;
+extern fn sqlite3_rollback_hook(db: DB, callback: ?ptr, app: ?ptr) ?ptr;
+extern fn sqlite3_set_authorizer(db: DB, auth: ?ptr, app: ?ptr) i32;
+extern fn sqlite3_trace_v2(db: DB, mask: u32, callback: ?ptr, app: ?ptr) i32;
+
+extern fn sqlite3_enable_load_extension(db: DB, onoff: i32) i32;
+extern fn sqlite3_load_extension(db: DB, file: cstring, proc: ?cstring, err_out: *?cstring) i32;
+
+extern fn sqlite3_table_column_metadata(db: DB, db_name: ?cstring, table: cstring, column: cstring, data_type_out: *?cstring, coll_seq_out: *?cstring, not_null_out: *i32, primary_key_out: *i32, autoinc_out: *i32) i32;
+
+extern fn sqlite3_serialize(db: DB, schema: cstring, size_out: *i64, flags: u32) ?ptr;
+extern fn sqlite3_deserialize(db: DB, schema: cstring, data: ptr, db_size: i64, buf_size: i64, flags: u32) i32;

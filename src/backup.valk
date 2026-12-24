@@ -86,6 +86,48 @@ extend Connection {
             sqlite3_close_v2(source)
         }
     }
+
+    /// Copies this database directly into an already-open destination `Connection` (for example
+    /// between two `:memory:` databases or from a file connection into an open `:memory:` snapshot).
+    + fn backup_to_connection(dest: Connection, options: BackupOptions (.{})) !Error {
+        if this.closed || dest.closed : throw .closed("The connection is closed", 0, "")
+        if this == dest : throw .error("Cannot back up a connection onto itself", SQLITE_ERROR, "")
+        dest.stop()
+        @unsafe : run_backup(dest.db, options.dest_name, this.db, options.source_name, options) !>
+    }
+
+    /// Writes a compacted, defragmented copy of the database to `path` using `VACUUM INTO`.
+    /// The target file must not already exist.
+    + fn vacuum_into(path: String) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        this.stop()
+        let sql = "VACUUM INTO ?"
+        let stmt = this.prepare_statement(sql) !>
+        @unsafe {
+            let raw = path.length > 0 ? path.data : "".data
+            let bcode = sqlite3_bind_text64(stmt.stmt, 1, raw, path.length.to(u64), sqlite_transient(), 1)
+            if bcode != SQLITE_OK {
+                stmt.finalize()
+                this.fail(bcode, sql)
+            }
+            let step = sqlite3_step(stmt.stmt)
+            while step == SQLITE_ROW {
+                step = sqlite3_step(stmt.stmt)
+            }
+            if step != SQLITE_DONE {
+                let message: String = sqlite3_errmsg(this.db)
+                stmt.finalize()
+                throw_code(step, message, sql)
+            }
+        }
+        stmt.finalize()
+    }
+
+    /// Rebuilds the database (or `schema` when given) in place to reclaim unused space.
+    + fn vacuum(schema: ?String (null)) !Error {
+        if isset(schema) : this.exec("VACUUM " + quote_name(schema)) !>
+        else : this.exec("VACUUM") !>
+    }
 }
 
 fn run_backup(dest: DB, dest_name: String, source: DB, source_name: String, options: BackupOptions) !Error {

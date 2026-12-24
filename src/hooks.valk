@@ -1,0 +1,475 @@
+// Connection hooks (update, commit, rollback, authorizer, trace/profile) and opt-in extension loading.
+
+global update_hooks: HashMap[uint, UpdateHook] (.{})
+global commit_hooks: HashMap[uint, CommitHook] (.{})
+global rollback_hooks: HashMap[uint, RollbackHook] (.{})
+global authorizers: HashMap[uint, AuthorizerHook] (.{})
+global trace_hooks: HashMap[uint, TraceHook] (.{})
+global next_hook_id: uint (1)
+
+/// Row modification kind reported to `Connection.update_hook`.
++ enum UpdateOp {
+    insert
+    delete
+    update
+}
+
+/// Decision returned by a `Connection.set_authorizer` callback.
++ enum AuthDecision {
+    /// Permit the operation (`SQLITE_OK`).
+    allow
+    /// Abort preparing the SQL statement with an authorization error (`SQLITE_DENY`).
+    deny
+    /// Disallow the specific action silently, e.g. reading NULL for a column (`SQLITE_IGNORE`).
+    ignore
+}
+
+/// Action code passed to a `Connection.set_authorizer` callback.
++ enum AuthAction {
+    create_index
+    create_table
+    create_temp_index
+    create_temp_table
+    create_temp_trigger
+    create_temp_view
+    create_trigger
+    create_view
+    delete
+    drop_index
+    drop_table
+    drop_temp_index
+    drop_temp_table
+    drop_temp_trigger
+    drop_temp_view
+    drop_trigger
+    drop_view
+    insert
+    pragma
+    read
+    select
+    transaction
+    update
+    attach
+    detach
+    alter_table
+    reindex
+    analyze
+    create_vtable
+    drop_vtable
+    function
+    savepoint
+    recursive
+    unknown
+}
+
+class UpdateHook {
+    handler: fn(UpdateOp, String, String, int)()
+}
+
+class CommitHook {
+    handler: fn()(bool)
+}
+
+class RollbackHook {
+    handler: fn()()
+}
+
+class AuthorizerHook {
+    handler: fn(AuthAction, String, String, String, String)(AuthDecision)
+}
+
+class TraceHook {
+    on_stmt: ?fn(String)() (null)
+    on_profile: ?fn(String, uint)() (null)
+}
+
+extend Connection {
+    update_hook_id: uint (0)
+    commit_hook_id: uint (0)
+    rollback_hook_id: uint (0)
+    authorizer_id: uint (0)
+    trace_hook_id: uint (0)
+
+    /// Registers a callback invoked whenever a row is inserted, updated, or deleted in a rowid
+    /// table: `handler(op, db_name, table, rowid)`. Passing `null` removes the hook.
+    ///
+    /// The handler runs inside the statement and must not modify the connection.
+    + fn update_hook(handler: ?fn(UpdateOp, String, String, int)()) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        if !isset(handler) {
+            this.remove_update_hook()
+            return
+        }
+        let old = this.update_hook_id
+        let id = next_hook_id++
+        update_hooks.set(id, UpdateHook { handler: handler })
+        let trampoline: fnptr(?ptr, i32, ?cstring, ?cstring, i64)() = call_update_hook
+        @unsafe : sqlite3_update_hook(this.db, trampoline.@cast(ptr), id.@cast(ptr))
+        this.update_hook_id = id
+        if old > 0 : update_hooks.remove(old)
+    }
+
+    /// Removes the hook set with `update_hook`.
+    + fn remove_update_hook() {
+        if this.update_hook_id == 0 : return
+        if !this.closed : @unsafe : sqlite3_update_hook(this.db, null, null)
+        update_hooks.remove(this.update_hook_id)
+        this.update_hook_id = 0
+    }
+
+    /// Registers a callback invoked before a transaction commits.
+    ///
+    /// Return `true` to allow the commit, or `false` to turn the commit into a rollback
+    /// (causing the commit to throw `Error.constraint`). Passing `null` removes the hook.
+    + fn commit_hook(handler: ?fn()(bool)) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        if !isset(handler) {
+            this.remove_commit_hook()
+            return
+        }
+        let old = this.commit_hook_id
+        let id = next_hook_id++
+        commit_hooks.set(id, CommitHook { handler: handler })
+        let trampoline: fnptr(?ptr)(i32) = call_commit_hook
+        @unsafe : sqlite3_commit_hook(this.db, trampoline.@cast(ptr), id.@cast(ptr))
+        this.commit_hook_id = id
+        if old > 0 : commit_hooks.remove(old)
+    }
+
+    /// Removes the hook set with `commit_hook`.
+    + fn remove_commit_hook() {
+        if this.commit_hook_id == 0 : return
+        if !this.closed : @unsafe : sqlite3_commit_hook(this.db, null, null)
+        commit_hooks.remove(this.commit_hook_id)
+        this.commit_hook_id = 0
+    }
+
+    /// Registers a callback invoked whenever a transaction is rolled back. Passing `null` removes
+    /// the hook.
+    + fn rollback_hook(handler: ?fn()()) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        if !isset(handler) {
+            this.remove_rollback_hook()
+            return
+        }
+        let old = this.rollback_hook_id
+        let id = next_hook_id++
+        rollback_hooks.set(id, RollbackHook { handler: handler })
+        let trampoline: fnptr(?ptr)() = call_rollback_hook
+        @unsafe : sqlite3_rollback_hook(this.db, trampoline.@cast(ptr), id.@cast(ptr))
+        this.rollback_hook_id = id
+        if old > 0 : rollback_hooks.remove(old)
+    }
+
+    /// Removes the hook set with `rollback_hook`.
+    + fn remove_rollback_hook() {
+        if this.rollback_hook_id == 0 : return
+        if !this.closed : @unsafe : sqlite3_rollback_hook(this.db, null, null)
+        rollback_hooks.remove(this.rollback_hook_id)
+        this.rollback_hook_id = 0
+    }
+
+    /// Installs a SQL compile-time authorizer (`sqlite3_set_authorizer`).
+    ///
+    /// Called during statement preparation with `(action, arg1, arg2, db_name, trigger_or_view)`.
+    /// Clears the statement cache so previously prepared statements cannot bypass the new policy.
+    /// Passing `null` removes the authorizer.
+    + fn set_authorizer(handler: ?fn(AuthAction, String, String, String, String)(AuthDecision)) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        this.clear_statement_cache()
+        if !isset(handler) {
+            this.remove_authorizer() !>
+            return
+        }
+        let old = this.authorizer_id
+        let id = next_hook_id++
+        authorizers.set(id, AuthorizerHook { handler: handler })
+        let trampoline: fnptr(?ptr, i32, ?cstring, ?cstring, ?cstring, ?cstring)(i32) = call_authorizer
+        let code: i32 = 0
+        @unsafe : code = sqlite3_set_authorizer(this.db, trampoline.@cast(ptr), id.@cast(ptr))
+        if code != SQLITE_OK {
+            authorizers.remove(id)
+            this.fail(code, "SET AUTHORIZER")
+        }
+        this.authorizer_id = id
+        if old > 0 : authorizers.remove(old)
+    }
+
+    /// Removes the authorizer installed with `set_authorizer`.
+    + fn remove_authorizer() !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        if this.authorizer_id == 0 : return
+        this.clear_statement_cache()
+        let code: i32 = 0
+        @unsafe : code = sqlite3_set_authorizer(this.db, null, null)
+        if code != SQLITE_OK : this.fail(code, "REMOVE AUTHORIZER")
+        authorizers.remove(this.authorizer_id)
+        this.authorizer_id = 0
+    }
+
+    /// Registers a SQL trace callback (`SQLITE_TRACE_STMT`) invoked with the expanded SQL text
+    /// whenever a statement starts running. Works alongside `profile`. Passing `null` disables it.
+    + fn trace(handler: ?fn(String)()) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        this.update_trace_hooks(true, handler, false, null) !>
+    }
+
+    /// Removes the SQL trace callback set with `trace`.
+    + fn remove_trace() {
+        if this.closed || this.trace_hook_id == 0 : return
+        this.update_trace_hooks(true, null, false, null) _
+    }
+
+    /// Registers a SQL profile callback (`SQLITE_TRACE_PROFILE`) invoked with `(sql, elapsed_ns)`
+    /// when each statement finishes. Works alongside `trace`. Passing `null` disables it.
+    + fn profile(handler: ?fn(String, uint)()) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        this.update_trace_hooks(false, null, true, handler) !>
+    }
+
+    /// Removes the SQL profile callback set with `profile`.
+    + fn remove_profile() {
+        if this.closed || this.trace_hook_id == 0 : return
+        this.update_trace_hooks(false, null, true, null) _
+    }
+
+    fn update_trace_hooks(set_stmt: bool, stmt_fn: ?fn(String)(), set_prof: bool, prof_fn: ?fn(String, uint)()) !Error {
+        let entry: ?TraceHook = this.trace_hook_id > 0 ? (trace_hooks.get(this.trace_hook_id) ! null) : null
+        let cur_stmt: ?fn(String)() = isset(entry) ? entry.on_stmt : null
+        let cur_prof: ?fn(String, uint)() = isset(entry) ? entry.on_profile : null
+        let next_stmt = set_stmt ? stmt_fn : cur_stmt
+        let next_prof = set_prof ? prof_fn : cur_prof
+
+        let mask: u32 = 0
+        if isset(next_stmt) : mask |= SQLITE_TRACE_STMT
+        if isset(next_prof) : mask |= SQLITE_TRACE_PROFILE
+
+        if mask == 0 {
+            let code: i32 = 0
+            @unsafe : code = sqlite3_trace_v2(this.db, 0, null, null)
+            if code != SQLITE_OK : this.fail(code, "TRACE")
+            if this.trace_hook_id > 0 {
+                trace_hooks.remove(this.trace_hook_id)
+                this.trace_hook_id = 0
+            }
+            return
+        }
+
+        let old = this.trace_hook_id
+        let id = next_hook_id++
+        trace_hooks.set(id, TraceHook { on_stmt: next_stmt, on_profile: next_prof })
+        let trampoline: fnptr(u32, ?ptr, ?ptr, ?ptr)(i32) = call_trace_v2
+        let code: i32 = 0
+        @unsafe : code = sqlite3_trace_v2(this.db, mask, trampoline.@cast(ptr), id.@cast(ptr))
+        if code != SQLITE_OK {
+            trace_hooks.remove(id)
+            this.fail(code, "TRACE")
+        }
+        this.trace_hook_id = id
+        if old > 0 : trace_hooks.remove(old)
+    }
+
+    /// Enables or disables loading native SQLite extensions on this connection.
+    ///
+    /// Disabled by default for security. Call `enable_load_extension(true)` before
+    /// `load_extension`, and optionally `enable_load_extension(false)` afterwards.
+    + fn enable_load_extension(enabled: bool) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let code: i32 = 0
+        @unsafe : code = sqlite3_enable_load_extension(this.db, enabled ? 1 : 0)
+        if code != SQLITE_OK : this.fail(code, "ENABLE LOAD EXTENSION")
+    }
+
+    /// Loads a native SQLite extension shared library from `path` (with optional C `entry_point`
+    /// symbol name). Requires `enable_load_extension(true)` first.
+    + fn load_extension(path: String, entry_point: ?String (null)) !Error {
+        if this.closed : throw .closed("The connection is closed", 0, "")
+        let err_msg: ?cstring = null
+        let code: i32 = 0
+        @unsafe {
+            let proc: ?cstring = isset(entry_point) ? entry_point.data_cstring : null
+            code = sqlite3_load_extension(this.db, path.data_cstring, proc, @ref(err_msg))
+            if code != SQLITE_OK {
+                let message = isset(err_msg) ? err_msg.to(String) : sqlite3_errmsg(this.db).to(String)
+                if isset(err_msg) : sqlite3_free(err_msg.@cast(?ptr))
+                throw_code(code, message, "LOAD EXTENSION " + path)
+            }
+            if isset(err_msg) : sqlite3_free(err_msg.@cast(?ptr))
+        }
+    }
+
+    fn release_all_hooks() {
+        if this.update_hook_id > 0 {
+            @unsafe : sqlite3_update_hook(this.db, null, null)
+            update_hooks.remove(this.update_hook_id)
+            this.update_hook_id = 0
+        }
+        if this.commit_hook_id > 0 {
+            @unsafe : sqlite3_commit_hook(this.db, null, null)
+            commit_hooks.remove(this.commit_hook_id)
+            this.commit_hook_id = 0
+        }
+        if this.rollback_hook_id > 0 {
+            @unsafe : sqlite3_rollback_hook(this.db, null, null)
+            rollback_hooks.remove(this.rollback_hook_id)
+            this.rollback_hook_id = 0
+        }
+        if this.authorizer_id > 0 {
+            @unsafe : sqlite3_set_authorizer(this.db, null, null)
+            authorizers.remove(this.authorizer_id)
+            this.authorizer_id = 0
+        }
+        if this.trace_hook_id > 0 {
+            @unsafe : sqlite3_trace_v2(this.db, 0, null, null)
+            trace_hooks.remove(this.trace_hook_id)
+            this.trace_hook_id = 0
+        }
+    }
+
+    fn detach_hooks_for_gc() {
+        if this.update_hook_id > 0 {
+            @unsafe : sqlite3_update_hook(this.db, null, null)
+            queue_cleanup(CLEANUP_UPDATE, this.update_hook_id)
+            this.update_hook_id = 0
+        }
+        if this.commit_hook_id > 0 {
+            @unsafe : sqlite3_commit_hook(this.db, null, null)
+            queue_cleanup(CLEANUP_COMMIT, this.commit_hook_id)
+            this.commit_hook_id = 0
+        }
+        if this.rollback_hook_id > 0 {
+            @unsafe : sqlite3_rollback_hook(this.db, null, null)
+            queue_cleanup(CLEANUP_ROLLBACK, this.rollback_hook_id)
+            this.rollback_hook_id = 0
+        }
+        if this.authorizer_id > 0 {
+            @unsafe : sqlite3_set_authorizer(this.db, null, null)
+            queue_cleanup(CLEANUP_AUTH, this.authorizer_id)
+            this.authorizer_id = 0
+        }
+        if this.trace_hook_id > 0 {
+            @unsafe : sqlite3_trace_v2(this.db, 0, null, null)
+            queue_cleanup(CLEANUP_TRACE, this.trace_hook_id)
+            this.trace_hook_id = 0
+        }
+    }
+}
+
+fn call_update_hook(app: ?ptr, op: i32, db_name: ?cstring, table: ?cstring, rowid: i64) {
+    if !isset(app) : return
+    let entry = update_hooks.get(app.@cast(uint)) ! return
+    let kind = op == SQLITE_INSERT ? UpdateOp.insert : (op == SQLITE_DELETE ? UpdateOp.delete : UpdateOp.update)
+    let db = isset(db_name) ? db_name.to(String) : ""
+    let tbl = isset(table) ? table.to(String) : ""
+    entry.handler(kind, db, tbl, rowid.to(int))
+}
+
+fn call_commit_hook(app: ?ptr) i32 {
+    if !isset(app) : return 0
+    let entry = commit_hooks.get(app.@cast(uint)) ! return 0
+    return entry.handler() ? 0 : 1
+}
+
+fn call_rollback_hook(app: ?ptr) {
+    if !isset(app) : return
+    let entry = rollback_hooks.get(app.@cast(uint)) ! return
+    entry.handler()
+}
+
+fn call_authorizer(app: ?ptr, action: i32, arg1: ?cstring, arg2: ?cstring, db_name: ?cstring, trigger: ?cstring) i32 {
+    if !isset(app) : return SQLITE_OK
+    let entry = authorizers.get(app.@cast(uint)) ! return SQLITE_OK
+    let a1 = isset(arg1) ? arg1.to(String) : ""
+    let a2 = isset(arg2) ? arg2.to(String) : ""
+    let db = isset(db_name) ? db_name.to(String) : ""
+    let trig = isset(trigger) ? trigger.to(String) : ""
+    let decision = entry.handler(auth_action_from_code(action), a1, a2, db, trig)
+    if decision == AuthDecision.deny : return SQLITE_DENY
+    if decision == AuthDecision.ignore : return SQLITE_IGNORE
+    return SQLITE_OK
+}
+
+fn call_trace_v2(event: u32, app: ?ptr, p: ?ptr, x: ?ptr) i32 {
+    if !isset(app) : return 0
+    let entry = trace_hooks.get(app.@cast(uint)) ! return 0
+    if event == SQLITE_TRACE_STMT {
+        let on_stmt = entry.on_stmt
+        if !isset(on_stmt) : return 0
+        let sql = ""
+        @unsafe {
+            let raw_x: ?cstring = isset(x) ? x.@cast(cstring) : null
+            let x_str = isset(raw_x) ? raw_x.to(String) : ""
+            if x_str.starts_with("--") {
+                sql = x_str
+            } else if isset(p) {
+                let expanded = sqlite3_expanded_sql(p.@cast(STMT))
+                if isset(expanded) {
+                    sql = expanded.to(String)
+                    sqlite3_free(expanded.@cast(?ptr))
+                } else {
+                    sql = x_str
+                }
+            } else {
+                sql = x_str
+            }
+        }
+        on_stmt(sql)
+        return 0
+    }
+    if event == SQLITE_TRACE_PROFILE {
+        let on_prof = entry.on_profile
+        if !isset(on_prof) : return 0
+        let sql = ""
+        let elapsed_ns: uint = 0
+        @unsafe {
+            if isset(p) {
+                let raw = sqlite3_sql(p.@cast(STMT))
+                if isset(raw) : sql = raw.to(String)
+            }
+            if isset(x) {
+                let ns = x.@cast(*i64)[0]
+                if ns > 0 : elapsed_ns = ns.to(uint)
+            }
+        }
+        on_prof(sql, elapsed_ns)
+        return 0
+    }
+    return 0
+}
+
+fn auth_action_from_code(code: i32) AuthAction {
+    if code == 1 : return AuthAction.create_index
+    if code == 2 : return AuthAction.create_table
+    if code == 3 : return AuthAction.create_temp_index
+    if code == 4 : return AuthAction.create_temp_table
+    if code == 5 : return AuthAction.create_temp_trigger
+    if code == 6 : return AuthAction.create_temp_view
+    if code == 7 : return AuthAction.create_trigger
+    if code == 8 : return AuthAction.create_view
+    if code == 9 : return AuthAction.delete
+    if code == 10 : return AuthAction.drop_index
+    if code == 11 : return AuthAction.drop_table
+    if code == 12 : return AuthAction.drop_temp_index
+    if code == 13 : return AuthAction.drop_temp_table
+    if code == 14 : return AuthAction.drop_temp_trigger
+    if code == 15 : return AuthAction.drop_temp_view
+    if code == 16 : return AuthAction.drop_trigger
+    if code == 17 : return AuthAction.drop_view
+    if code == 18 : return AuthAction.insert
+    if code == 19 : return AuthAction.pragma
+    if code == 20 : return AuthAction.read
+    if code == 21 : return AuthAction.select
+    if code == 22 : return AuthAction.transaction
+    if code == 23 : return AuthAction.update
+    if code == 24 : return AuthAction.attach
+    if code == 25 : return AuthAction.detach
+    if code == 26 : return AuthAction.alter_table
+    if code == 27 : return AuthAction.reindex
+    if code == 28 : return AuthAction.analyze
+    if code == 29 : return AuthAction.create_vtable
+    if code == 30 : return AuthAction.drop_vtable
+    if code == 31 : return AuthAction.function
+    if code == 32 : return AuthAction.savepoint
+    if code == 33 : return AuthAction.recursive
+    return AuthAction.unknown
+}

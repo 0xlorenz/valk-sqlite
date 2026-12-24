@@ -60,16 +60,16 @@ each users as user {
 let count = (db.value("SELECT count(*) FROM users") ! panic("%{E.message}")).to_int()
 ```
 
-`run` returns the number of rows it changed, `select` returns every row, and `value` returns
-the first column of the first row. For a result too large to hold in memory, `query` and
-`fetch_row` walk it a row at a time:
+`run` returns the number of rows it changed, `select` returns every row, `one` returns the first
+row (or `null`), and `value` returns the first column of the first row. For zero-allocation
+streaming over large results, `each_row` calls a `local fn` per row and finishes automatically, or
+`query` with `fetch_row` / `next_row` gives manual control:
 
 ```rust
-db.query("SELECT id, name FROM users ORDER BY id") ! panic("%{E.message}")
-let row: Map[sqlite.Value] = .{}
-while (db.fetch_row(row) ! panic("%{E.message}")) {
-    println((row["name"] ?? sqlite.Value.null()).to_string())
-}
+db.each_row("SELECT id, name FROM users ORDER BY id", fn(row: sqlite.Connection) bool !sqlite.Error {
+    println(row.col_int(0) + ": " + row.col_string(1))
+    return true
+}) ! panic("%{E.message}")
 ```
 
 The same map is filled again for every row. Without a map at all, `next_row` moves to the next
@@ -87,9 +87,9 @@ while db.next_row() ! panic("%{E.message}") {
 
 There are `col_int`, `col_uint`, `col_float`, `col_bool`, `col_string`, their `_or_null` versions,
 `col_view` (direct zero-copy slice for text and blobs; multiple views from the same row stay valid
-together until the next row), `col_bytes_into` (appends into a reusable `ByteBuffer`), `col_value`,
-`col_type` and `col_is_null`; `col_count`, `col_name`, `col_index` and `col_decltype` describe the
-columns.
+together until the next row), `col_bytes` (byte length without copying), `col_bytes_into` (appends
+into a reusable `ByteBuffer`), `col_value`, `col_type` and `col_is_null`; `col_count`, `col_name`,
+`col_index` and `col_decltype` describe the columns.
 
 A query that is read to the end lets go of its statement by itself. To stop early, such as
 after the first row, call `finish`; otherwise the statement keeps its read lock, which in WAL
@@ -159,11 +159,13 @@ db.transaction(fn() !sqlite.Error {
 }, true) ! panic("%{E.message}")
 ```
 
-`begin`, `commit` and `rollback` are also available directly when you prefer manual control.
-Passing `immediate: true` takes the write lock at once, which is what a transaction that reads a
-value and then writes it back needs: without it two such transactions can both read, and the
-second one to write is thrown out with `busy`. `with_savepoint` (and manual `savepoint`,
-`rollback_to` and `release`) roll back a part of a transaction.
+`with_transaction(body, mode)` supports `TransactionMode.deferred`, `TransactionMode.immediate`,
+and `TransactionMode.exclusive` and automatically uses nested savepoints when called inside an
+active transaction. `begin`, `begin_with`, `commit`, `rollback`, `txn_state`, `with_savepoint`,
+`savepoint`, `rollback_to` and `release` are also available for manual control. Passing
+`immediate: true` takes the write lock at once, which is what a transaction that reads a value and
+then writes it back needs: without it two such transactions can both read, and the second one to
+write is thrown out with `busy`.
 
 Many writes belong in one transaction. SQLite commits each statement on its own otherwise,
 which means a disk flush per row.
@@ -180,15 +182,20 @@ let db = sqlite.open("app.db", .{
     synchronous: sqlite.Synchronous.normal // standard WAL companion; default is `keep`
 }) ! panic("%{E.message}")
 
+let db = sqlite.open_wal("app.db") ! panic("%{E.message}") // WAL + NORMAL sync + 64 MiB cache + MEMORY temp_store + mmap
 let memory = sqlite.open_memory() ! panic("%{E.message}")   // gone when the connection closes
 ```
 
 The defaults are what a program that serves requests wants: WAL, foreign keys on, and a wait
-rather than an immediate `busy`. `journal` and `synchronous` are left alone for in-memory
-databases (including URI databases with `mode=memory`) and read-only connections.
+rather than an immediate `busy`. `OpenOptions` also supports `shared_cache`, `memory`, `nofollow`,
+`cache_size`, `temp_store`, and `mmap_size` (or apply them later with `db.configure_pragmas`).
+`journal` and `synchronous` are left alone for in-memory databases (including URI databases with
+`mode=memory`) and read-only connections.
 
-`db.set_busy_timeout(ms)`, `db.total_changes()`, `db.db_filename()`, `db.get_pragma(name)` and
-`db.set_pragma(name, value)` inspect or adjust an open connection.
+`db.set_busy_timeout(ms)`, `db.changes()`, `db.total_changes()`, `db.db_filename()`,
+`db.table_column_metadata(table, col)`, `db.release_memory()`, `db.get_pragma(name)`,
+`db.set_pragma(name, value)`, `sqlite.has_fts5()`, `sqlite.has_json()`, and
+`sqlite.has_compile_option(name)` inspect or adjust an open connection.
 
 ## Cancellation, timeouts, and limits
 
@@ -274,6 +281,9 @@ let per_team = db.select("SELECT team, median(score) FROM results GROUP BY team"
 ```
 
 Every group gets an object of its own, so `GROUP BY` works as it does for `sum` or `count`.
+SQL window functions (`OVER (...)`) are registered the same way via `create_window_function` (using
+the `WindowAggregate` interface with `step`, `inverse`, `value`, and `finish`) and removed with
+`remove_window_function`.
 
 A collation is an ordering of text, used by `COLLATE`, by a comparison and by an index:
 
@@ -312,11 +322,29 @@ db.backup_to("backup.db", .{
 // Restore a backup or load a file database into :memory:
 let mem = sqlite.open_memory() ! panic("%{E.message}")
 mem.backup_from("backup.db") ! panic("%{E.message}")
+
+// Copy directly between two open connections, compact with VACUUM INTO, or snapshot as bytes:
+db.backup_to_connection(mem) ! panic("%{E.message}")
+db.vacuum_into("compact.db") ! panic("%{E.message}")
+let bytes = mem.serialize() ! panic("%{E.message}")
+let clone = sqlite.open_memory() ! panic("%{E.message}")
+clone.deserialize(bytes) ! panic("%{E.message}")
 ```
 
 This is SQLite's online backup: pages are stepped in chunks with automatic retry on `busy`/`locked`
 so other connections can keep writing. Copying the file with `fs.copy` cannot, and can give a
 damaged copy.
+
+## Hooks, tracing, and extensions
+
+- `db.update_hook(fn(op, db_name, table, rowid) { ... })` fires on row inserts, updates, and deletes.
+- `db.commit_hook(fn() bool { ... })` fires before commit (returning `false` rolls back with `Error.constraint`).
+- `db.rollback_hook(fn() { ... })` fires on every transaction rollback.
+- `db.set_authorizer(fn(action, arg1, arg2, db_name, trigger) sqlite.AuthDecision { ... })` enforces
+  compile-time SQL policies (`allow`, `deny`, `ignore`) and invalidates the statement cache automatically.
+- `db.trace(fn(sql) { ... })` and `db.profile(fn(sql, elapsed_ns) { ... })` observe expanded SQL and
+  execution timings (both can be active at the same time).
+- `db.enable_load_extension(true)` and `db.load_extension(path)` load native SQLite extensions (disabled by default).
 
 ## Streaming BLOB I/O
 
@@ -332,8 +360,9 @@ blob.write_at(0, chunk) ! panic("%{E.message}")
 let n = blob.read_into(0, buf.view()) ! panic("%{E.message}")
 ```
 
-`Blob.reopen(rowid)` retargets the handle to another row without reopening, and `Blob.read_all()`
-reads the whole blob when convenient.
+`Blob.read(offset, length)` reads a slice into a new `String`, `Blob.reopen(rowid)` retargets the
+handle to another row without reopening, and `Blob.read_all()` reads the whole blob. Use
+`Statement.bind_zeroblob(index, size)` to preallocate zero-filled blobs without allocating in Valk.
 
 ## WAL checkpoints
 
@@ -475,7 +504,9 @@ db.exec("INSERT INTO users (name, age) VALUES (:name, :age)", .{ "name" => "Ada"
 let rows = db.all("SELECT * FROM users WHERE age > :age", .{ "age" => 18 }) ! panic("%{E.message}")
 ```
 
-The connection's own API stays available next to it.
+The connection's own API stays available next to it. `SqlRows` also implements `sql.ColumnarRows`
+(unwrapped via `sqlite.as_columnar(rows)` or `match rows { sqlite.SqlRows as cr => ... }`) for
+zero-map `sql.RowScanner[T]` scanning.
 
 ## Development
 
@@ -489,9 +520,7 @@ against it from `vendor/`.
 
 ## Not supported
 
-The update, commit and authorizer hooks are not bound (the WAL hook is), and neither are extensions, encryption,
-and the session and serialization interfaces. Scalar functions, aggregates and collations are,
-see above.
+Database encryption (SEE/SQLCipher) and the session/changeset extension are not bound.
 
 ## License
 
