@@ -81,10 +81,11 @@
             <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/connect.valk" target="_blank" rel="noopener">src/connect.valk ↗</a>
           </div>
           <p>
-            <code>sqlite.open()</code> opens or creates a database file with safe defaults: WAL journal mode,
-            foreign-key enforcement enabled, and a 5,000&nbsp;ms busy timeout. For production disk workloads,
-            <code>sqlite.open_wal()</code> applies a full WAL preset; for ephemeral databases and tests, use
-            <code>sqlite.open_memory()</code> (or pass <code>":memory:"</code>).
+            <code>sqlite.open()</code> opens or creates a database file with safe defaults: <strong>WAL (Write-Ahead
+            Logging)</strong> so readers and writers don't block each other, foreign-key enforcement enabled, and a
+            5,000&nbsp;ms busy timeout. For production disk workloads, <code>sqlite.open_wal()</code> applies a full
+            tuned preset; for temporary databases and tests, use <code>sqlite.open_memory()</code> (or pass
+            <code>":memory:"</code>).
           </p>
 
           <div class="code-block">
@@ -399,6 +400,12 @@ db.set_limit(sqlite.Limit.expr_depth, 100) ! panic("%{E.message}")</code></pre>
             <h2>WAL Mode, Checkpoints &amp; Performance Tuning</h2>
             <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/wal.valk" target="_blank" rel="noopener">src/wal.valk ↗</a>
           </div>
+          <p>
+            <strong>WAL (Write-Ahead Logging)</strong> appends writes to a separate <code>-wal</code> file instead of
+            overwriting the main database file immediately, then periodically merges them back (a <em>checkpoint</em>).
+            This lets multiple readers query the database at the same time a writer is writing and makes writes much
+            faster on local disks.
+          </p>
           <p>
             Start disk-backed services with <code>sqlite.open_wal()</code> or apply pragmas to an open connection
             via <code>configure_pragmas()</code>. Tune the built-in prepared statement cache with

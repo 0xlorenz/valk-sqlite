@@ -1,6 +1,6 @@
 # valk-sqlite
 
-Embedded SQLite for [Valk](https://valk-lang.dev) — one database file, no server, with WAL concurrency, prepared statements, backups, and full C-level performance.
+Embedded SQLite for [Valk](https://valk-lang.dev) — one database file, no server, with WAL (Write-Ahead Logging) concurrency, prepared statements, backups, and full C-level performance.
 
 **[Documentation](https://0xlorenz.github.io/valk-sqlite/) · [Core Guide](https://0xlorenz.github.io/valk-sqlite/guide.html) · [Advanced SQLite](https://0xlorenz.github.io/valk-sqlite/advanced.html) · [API Reference](docs/api.md)**
 
@@ -52,7 +52,7 @@ fn main() {
 
 ## Key capabilities
 
-- **Transactions, Savepoints & WAL Concurrency** — WAL mode, enforced foreign keys, and a 5s busy timeout enabled by default; `open_wal()` production pragmas, `transaction()` with `immediate` locking, composable savepoints via `with_transaction()`, and off-thread checkpoints via `wal_hook()` + `checkpoint()`.
+- **Transactions, Savepoints & Concurrent Reads (WAL)** — Enables **WAL (Write-Ahead Logging)** by default so readers never block writers (and writes are faster), along with enforced foreign keys and a 5s busy timeout; includes `open_wal()` production settings, `transaction()` with `immediate` locking, composable savepoints via `with_transaction()`, and off-thread checkpoints via `wal_hook()` + `checkpoint()`.
 - **Prepared Statements & Zero-Copy Fast Paths** — Automatic 64-entry LRU statement cache for `run()` / `select()` / `one()` / `value()`, reusable `Statement`s with positional `bind_text_bytes()` / `bind_blob_bytes()`, and `each_row()` / `next_row()` + `col_view()` for 0 B/row reads ([benchmarks](https://0xlorenz.github.io/valk-sqlite/guide.html#wal-performance)).
 - **Custom SQL Functions, Backups & Incremental BLOB I/O** — Register Valk scalar functions, `Aggregate`s, sliding `WindowAggregate`s, and zero-copy `create_collation_bytes()`; run chunked online `backup_to()` / `backup_from()`, `vacuum_into()`, in-memory `serialize()` / `deserialize()`, and streaming `open_blob()` I/O.
 - **Safety, Observability & Ecosystem Interop** — Thread-safe `InterruptHandle` query cancellation, `progress_handler()` deadlines, runtime `Limit` bounds, compile-time `set_authorizer()`, `trace()` / `profile()`, commit/update/rollback hooks, loadable extensions, drop-in [valk-sql](https://github.com/0xlorenz/valk-sql) adapter (`sqlite.database(con)` with `ColumnarRows`), and raw `sqlite3*` / `sqlite3_stmt*` handles.

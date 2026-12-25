@@ -92,15 +92,15 @@
             <div class="feature-card">
               <h3>Zero-Server, Safe Defaults</h3>
               <p>
-                <code>sqlite.open()</code> enables WAL journal mode, foreign-key enforcement, and a 5-second busy
-                timeout out of the box—preventing SQLite's most common footguns.
+                <code>sqlite.open()</code> enables WAL (Write-Ahead Logging), foreign-key enforcement, and a 5-second
+                busy timeout out of the box—preventing SQLite's most common footguns.
               </p>
             </div>
             <div class="feature-card">
-              <h3>WAL Concurrency &amp; Tuning</h3>
+              <h3>Concurrent Reads &amp; Fast Writes (WAL)</h3>
               <p>
-                Concurrent readers alongside a writer, one-call <code>open_wal()</code> production pragmas,
-                composable savepoints, and off-thread WAL checkpoint hooks.
+                Write-Ahead Logging appends changes to a sidecar log instead of locking the main file, so readers
+                can query while a writer writes. Use <code>open_wal()</code> for a full production preset.
               </p>
             </div>
             <div class="feature-card">
@@ -200,8 +200,9 @@ valk build ./src --target win-x64 -L .          # links against sqlite3.lib</cod
             <h2>Quick Start</h2>
           </div>
           <p>
-            Open a database file with WAL tuning via <code>sqlite.open_wal()</code> (or use <code>sqlite.open(":memory:")</code>
-            for an ephemeral in-memory database), define a table, insert with bound parameters, and stream typed rows:
+            Open a database file with <code>sqlite.open_wal()</code> (enables Write-Ahead Logging for concurrent reads
+            and faster writes — or use <code>sqlite.open_memory()</code> for a temporary in-memory database), define a
+            table, insert with bound parameters, and stream typed rows:
           </p>
 
           <div class="code-block">
