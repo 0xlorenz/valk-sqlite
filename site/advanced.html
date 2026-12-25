@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Advanced SQLite — valk-sqlite</title>
+  <meta name="description" content="Advanced SQLite capabilities in valk-sqlite: custom Valk SQL functions, aggregates, window functions, collations, online backups, serialization, incremental BLOB I/O, hooks, authorizers, zero-copy fast paths, valk-sql interop, and error codes." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">DB</span>
+          <span>valk-sqlite</span>
+          <span class="brand-ver">v0.7</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview &amp; Setup</a>
+        <a href="guide.html">Core Guide</a>
+        <a href="advanced.html" class="active">Advanced SQLite</a>
+        <a href="https://github.com/0xlorenz/valk-sqlite/blob/main/docs/api.md" class="hide-xs" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-sqlite" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Overview &amp; Setup</div>
+        <a href="index.html#overview">Overview</a>
+        <a href="index.html#install">Prerequisites &amp; Install</a>
+        <a href="index.html#quick-start">Quick Start</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Core Guide</div>
+        <a href="guide.html#opening">Opening Databases</a>
+        <a href="guide.html#values">Values &amp; Placeholders</a>
+        <a href="guide.html#statements">Statements &amp; Rows</a>
+        <a href="guide.html#transactions">Transactions &amp; Savepoints</a>
+        <a href="guide.html#concurrency">Threads &amp; Cancellation</a>
+        <a href="guide.html#wal-performance">WAL &amp; Performance</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Advanced SQLite</div>
+        <a href="#functions" class="active">Functions &amp; Collations</a>
+        <a href="#backups">Backups &amp; Serialization</a>
+        <a href="#blobs">Incremental BLOB I/O</a>
+        <a href="#hooks-extensions">Hooks &amp; Extensions</a>
+        <a href="#zero-copy">Zero-Copy Fast Paths</a>
+        <a href="#valk-sql">valk-sql &amp; Raw Handles</a>
+        <a href="#errors-limits">Errors &amp; Safety Limits</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">API Reference</div>
+        <a href="https://github.com/0xlorenz/valk-sqlite/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-sqlite" target="_blank" rel="noopener">GitHub Repository ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">ADVANCED SQLITE</div>
+          <h1>Extending &amp; Optimizing SQLite</h1>
+          <p>
+            Beyond standard queries: extend SQLite's query engine with Valk functions and collations, run
+            live backups and in-memory snapshots, stream multi-megabyte BLOBs, hook into commits and SQL
+            compilation, hit zero-copy fast paths, and interoperate with <code>valk-sql</code> or raw C handles.
+          </p>
+        </div>
+
+        <!-- 1. FUNCTIONS, AGGREGATES, WINDOWS & COLLATIONS -->
+        <section id="functions" class="doc-section">
+          <div class="section-heading">
+            <h2>Custom SQL Functions, Aggregates, Window Functions &amp; Collations</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/aggregate.valk" target="_blank" rel="noopener">src/aggregate.valk ↗</a>
+          </div>
+          <p>
+            Register Valk code directly inside SQLite's SQL evaluator. Pass <code>arg_count: -1</code> for
+            variadic functions, <code>deterministic: true</code> so SQLite can use the function in expression
+            indexes, and <code>direct_only: true</code> (<code>SQLITE_DIRECTONLY</code>) to forbid calls from
+            triggers, views, and <code>CHECK</code> constraints. Any error thrown by a handler propagates as the
+            query's error; handlers run on the query thread and must not re-enter the same connection.
+          </p>
+
+          <h3>Scalar Functions</h3>
+          <div class="code-block">
+            <div class="code-header">
+              <span>scalar_function.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">db.create_function("slugify", 1, fn(args: Array[sqlite.Value]) sqlite.Value !sqlite.Error {
+    let text = (args.get(0) !? sqlite.Value.null()).to_string()
+    return sqlite.Value.of(text.lower().replace(" ", "-"))
+}, true) ! panic("%{E.message}")
+
+let slug = db.value("SELECT slugify(title) FROM posts WHERE id = :id", .{ "id" =&gt; 1 }) ! panic("%{E.message}")
+db.remove_function("slugify", 1) ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <h3>Aggregates &amp; Sliding Window Functions</h3>
+          <p>
+            Implement <code>sqlite.Aggregate</code> (<code>step</code> + <code>finish</code>) for
+            <code>GROUP BY</code> aggregates, or <code>sqlite.WindowAggregate</code> (<code>step</code>,
+            <code>inverse</code>, <code>value</code>, <code>finish</code>) for SQL window functions with
+            <code>OVER (...)</code> via <code>create_window_function()</code> / <code>remove_window_function()</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>aggregate_and_window.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">class Median is sqlite.Aggregate {
+    values: Array[float] (.{})
+    + fn step(args: Array[sqlite.Value]) !sqlite.Error {
+        this.values.append((args.get(0) !? sqlite.Value.null()).to_float())
+    }
+    + fn finish() sqlite.Value !sqlite.Error {
+        if this.values.length == 0 : return sqlite.Value.null()
+        this.values.sort()
+        return sqlite.Value.of_float(this.values.get(this.values.length / 2) !? 0)
+    }
+}
+
+db.create_aggregate("median", 1, fn() sqlite.Aggregate { return Median {} }, true) ! panic("%{E.message}")
+let per_team = db.select("SELECT team, median(score) FROM results GROUP BY team") ! panic("%{E.message}")
+db.remove_aggregate("median", 1) ! panic("%{E.message}")
+
+// Sliding window aggregate usable with OVER (ROWS BETWEEN ...)
+class RunningSum is sqlite.WindowAggregate {
+    total: int (0)
+    + fn step(args: Array[sqlite.Value]) !sqlite.Error { this.total += (args.get(0) !? sqlite.Value.null()).to_int() }
+    + fn inverse(args: Array[sqlite.Value]) !sqlite.Error { this.total -= (args.get(0) !? sqlite.Value.null()).to_int() }
+    + fn value() sqlite.Value !sqlite.Error { return sqlite.Value.of_int(this.total) }
+    + fn finish() sqlite.Value !sqlite.Error { return sqlite.Value.of_int(this.total) }
+}
+
+db.create_window_function("win_sum", 1, fn() sqlite.WindowAggregate { return RunningSum {} }) ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <h3>Custom Collations (Standard &amp; Zero-Copy)</h3>
+          <p>
+            Define custom text ordering for <code>COLLATE</code>, comparisons, and indexes. Unlike SQLite's
+            ASCII-only <code>NOCASE</code>, a Valk collation can fold Unicode with <code>String.lower()</code>—or
+            use <code>create_collation_bytes()</code> to compare <code>local &amp;[u8]</code> slices directly
+            without allocating two <code>String</code>s per comparison on large sorts.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>collations.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">db.create_collation("caseless", fn(left: String, right: String) int {
+    let a = left.lower()
+    let b = right.lower()
+    if a == b : return 0
+    return a &lt; b ? -1 : 1
+}) ! panic("%{E.message}")
+
+// Zero-copy byte-slice collation for high-throughput sorts &amp; index lookups
+db.create_collation_bytes("fast_bin", fn(a: local &amp;[u8], b: local &amp;[u8]) int {
+    let min_len = a.length &lt; b.length ? a.length : b.length
+    let i: uint = 0
+    while i &lt; min_len {
+        if a[i] != b[i] : return a[i] &lt; b[i] ? -1 : 1
+        i += 1
+    }
+    if a.length == b.length : return 0
+    return a.length &lt; b.length ? -1 : 1
+}) ! panic("%{E.message}")
+
+db.query("SELECT name FROM users ORDER BY name COLLATE caseless") ! panic("%{E.message}")
+db.remove_collation("caseless") ! panic("%{E.message}")</code></pre>
+          </div>
+        </section>
+
+        <!-- 2. ONLINE BACKUPS & SERIALIZATION -->
+        <section id="backups" class="doc-section">
+          <div class="section-heading">
+            <h2>Online Backups &amp; Database Serialization</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/backup.valk" target="_blank" rel="noopener">src/backup.valk ↗</a>
+          </div>
+          <p>
+            Never copy an open SQLite file with raw file copy—it can capture a torn page mid-write. Use SQLite's
+            online backup API (<code>backup_to()</code>, <code>backup_from()</code>,
+            <code>backup_to_connection()</code>), which copies pages in chunks and retries automatically on
+            <code>busy</code>/<code>locked</code> while concurrent writers continue. For compacted snapshots use
+            <code>vacuum_into()</code>; for in-memory database images, use <code>serialize()</code>,
+            <code>serialize_into()</code>, and <code>deserialize()</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>backups_and_serialize.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Simple online backup
+db.backup_to("backup.db") ! panic("%{E.message}")
+
+// Chunked online backup with progress reporting
+db.backup_to("backup.db", .{
+    pages_per_step: 100
+    sleep_ms: 25
+    on_progress: fn(remaining: uint, total: uint) {
+        println("copied " + (total - remaining) + "/" + total + " pages")
+    }
+}) ! panic("%{E.message}")
+
+// Restore a file backup into an in-memory database, or compact into a new file
+let mem = sqlite.open_memory() ! panic("%{E.message}")
+mem.backup_from("backup.db") ! panic("%{E.message}")
+db.backup_to_connection(mem) ! panic("%{E.message}")
+db.vacuum_into("compact.db") ! panic("%{E.message}")
+
+// Serialize an entire database into bytes (or append directly into a ByteBuffer)
+let bytes = mem.serialize() ! panic("%{E.message}")
+let written = mem.serialize_into(buf) ! panic("%{E.message}")
+
+// Deserialize raw SQLite image bytes into a connection (WAL headers auto-normalized)
+let clone = sqlite.open_memory() ! panic("%{E.message}")
+clone.deserialize(bytes) ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>WAL snapshots:</strong> SQLite's <code>sqlite3_deserialize</code> rejects WAL-version header
+            bytes (offsets 18–19). <code>Connection.deserialize()</code> automatically normalizes WAL headers
+            to rollback format so snapshots taken from WAL-mode databases load cleanly into memory. Pass
+            <code>read_only: true</code> to mount a snapshot read-only.
+          </div>
+        </section>
+
+        <!-- 3. INCREMENTAL BLOB I/O -->
+        <section id="blobs" class="doc-section">
+          <div class="section-heading">
+            <h2>Incremental BLOB I/O</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/blob.valk" target="_blank" rel="noopener">src/blob.valk ↗</a>
+          </div>
+          <p>
+            For large binary payloads that should not be buffered whole in memory, <code>db.open_blob()</code>
+            wraps SQLite's incremental BLOB I/O (<code>sqlite3_blob_open</code>). Because SQLite cannot resize a
+            BLOB through a blob handle, preallocate its byte size with SQL <code>zeroblob(:n)</code> or
+            <code>Statement.bind_zeroblob(index, size)</code>, then stream chunks in place.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>streaming_blob.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Preallocate a 1 MiB BLOB row
+db.run("INSERT INTO files (data) VALUES (zeroblob(:n))", .{ "n" =&gt; 1024 * 1024 }) ! panic("%{E.message}")
+
+// Open writable handle by (table, column, rowid, writable)
+let blob = db.open_blob("files", "data", db.last_insert_id, true) ! panic("%{E.message}")
+defer blob.close()
+
+blob.write_at(0, chunk) ! panic("%{E.message}")
+let n = blob.read_into(0, buf.view()) ! panic("%{E.message}")
+
+// Convenience readers &amp; row retargeting
+let part = blob.read(0, 4096) ! panic("%{E.message}")
+let all = blob.read_all() ! panic("%{E.message}")
+blob.reopen(other_rowid) ! panic("%{E.message}") // retarget without reopening handle</code></pre>
+          </div>
+        </section>
+
+        <!-- 4. HOOKS, PROGRESS HANDLERS, AUTHORIZERS & EXTENSIONS -->
+        <section id="hooks-extensions" class="doc-section">
+          <div class="section-heading">
+            <h2>Hooks, Progress Handlers, Authorizers &amp; Loadable Extensions</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/hooks.valk" target="_blank" rel="noopener">src/hooks.valk ↗</a>
+          </div>
+          <p>
+            Observe row mutations, gate commits, enforce compile-time SQL access policies, profile query
+            execution time, cap query runtimes, and load native SQLite shared-library extensions:
+          </p>
+
+          <ul class="simple-list">
+            <li><code>db.update_hook(fn(op, db_name, table, rowid) { ... })</code> — fires on inserts, updates, and deletes (<code>UpdateOp</code>) in rowid tables.</li>
+            <li><code>db.commit_hook(fn() bool { ... })</code> — runs before commit; returning <code>false</code> rolls back with <code>Error.constraint</code>.</li>
+            <li><code>db.rollback_hook(fn() { ... })</code> — fires whenever a transaction rolls back.</li>
+            <li><code>db.progress_handler(vm_steps, fn() bool { ... })</code> — fires every <em>N</em> SQLite VM instructions; return <code>true</code> to abort with <code>Error.interrupted</code>.</li>
+            <li><code>db.set_authorizer(fn(action, a1, a2, db_name, trigger) sqlite.AuthDecision { ... })</code> — inspects statements at prepare time (<code>allow</code>, <code>deny</code>, <code>ignore</code>) and automatically clears the statement cache.</li>
+            <li><code>db.trace(fn(sql) { ... })</code> &amp; <code>db.profile(fn(sql, elapsed_ns) { ... })</code> — log expanded SQL and nanosecond execution timings simultaneously.</li>
+            <li><code>db.enable_load_extension(true)</code> + <code>db.load_extension(path)</code> — load native extensions (disabled by default for security).</li>
+          </ul>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>hooks_and_extensions.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Reject DROP TABLE at SQL prepare time
+db.set_authorizer(fn(action: sqlite.AuthAction, a1: String, a2: String, db_name: String, trig: String) sqlite.AuthDecision {
+    if action == .drop_table : return .deny
+    return .allow
+}) ! panic("%{E.message}")
+
+// Profile slow queries in nanoseconds
+db.profile(fn(sql: String, elapsed_ns: uint) {
+    if elapsed_ns &gt; 10_000_000 : println("SLOW (" + (elapsed_ns / 1_000_000) + "ms): " + sql)
+}) ! panic("%{E.message}")
+
+// Audit row changes
+db.update_hook(fn(op: sqlite.UpdateOp, db_name: String, table: String, rowid: int) {
+    println("table=" + table + " rowid=" + rowid)
+}) ! panic("%{E.message}")
+
+// Opt-in native SQLite extension loading
+db.enable_load_extension(true) ! panic("%{E.message}")
+db.load_extension("./my_ext.so") ! panic("%{E.message}")
+db.enable_load_extension(false) ! panic("%{E.message}")</code></pre>
+          </div>
+        </section>
+
+        <!-- 5. ZERO-COPY / HIGH-PERFORMANCE FAST PATHS -->
+        <section id="zero-copy" class="doc-section">
+          <div class="section-heading">
+            <h2>Zero-Copy &amp; High-Performance Fast Paths</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/row.valk" target="_blank" rel="noopener">src/row.valk ↗</a>
+          </div>
+          <p>
+            For hot loops, avoid per-row <code>Map[Value]</code> and <code>String</code> allocations by pairing
+            an explicit <code>Statement</code> with positional slice bindings and columnar reads. Multiple
+            <code>col_view()</code> slices read from the same row stay valid together until the next row is stepped.
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Task</th>
+                  <th>Ergonomic API</th>
+                  <th>Zero-Copy / Fast-Path API</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Reading rows</td>
+                  <td><code>db.select()</code>, <code>db.one()</code>, <code>db.fetch_row(map)</code></td>
+                  <td><code>db.each_row()</code>, <code>next_row()</code> + <code>col_int()</code> / <code>col_view()</code> / <code>col_bytes_into()</code></td>
+                </tr>
+                <tr>
+                  <td>Repeated queries</td>
+                  <td><code>db.run(sql, map)</code> (LRU-cached)</td>
+                  <td><code>db.prepare(sql)</code> + <code>bind_int()</code> / <code>bind_text_bytes()</code> / <code>bind_blob_bytes()</code></td>
+                </tr>
+                <tr>
+                  <td>Large BLOBs</td>
+                  <td><code>Value.of_blob(str)</code></td>
+                  <td><code>bind_zeroblob()</code> + <code>db.open_blob()</code> (<code>read_into()</code>, <code>write_at()</code>)</td>
+                </tr>
+                <tr>
+                  <td>Collations</td>
+                  <td><code>db.create_collation(name, fn)</code></td>
+                  <td><code>db.create_collation_bytes(name, fn(a: local &amp;[u8], b: local &amp;[u8]) int)</code></td>
+                </tr>
+                <tr>
+                  <td>Snapshots</td>
+                  <td><code>db.serialize()</code></td>
+                  <td><code>db.serialize_into(byte_buffer)</code></td>
+                </tr>
+                <tr>
+                  <td><code>valk-sql</code> rows</td>
+                  <td><code>db.all()</code> (<code>Map[Value]</code>)</td>
+                  <td><code>sqlite.as_columnar(rows)</code> (<code>sql.ColumnarRows</code>)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>zero_copy_loop.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let stmt = db.prepare("SELECT id, name, payload FROM events WHERE kind = ?") ! panic("%{E.message}")
+defer stmt.close()
+
+stmt.bind_text_bytes(1, kind_slice)
+stmt.each_row(fn(row: sqlite.Connection) bool !sqlite.Error {
+    let id = row.col_int(0)
+    let name_view = row.col_view(1)     // zero-copy &amp;[u8] borrowed from SQLite
+    let payload_len = row.col_bytes(2)  // byte length without copying
+    row.col_bytes_into(2, scratch_buf)  // append into reusable ByteBuffer
+    return true
+}) ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Benchmarks:</strong> See <a href="guide.html#wal-performance">WAL &amp; Performance</a> in the
+            Core Guide for measured timings comparing map-based selects against 0&nbsp;B/row <code>col_view()</code> reads.
+          </div>
+        </section>
+
+        <!-- 6. PAIRING WITH VALK-SQL & RAW C HANDLES -->
+        <section id="valk-sql" class="doc-section">
+          <div class="section-heading">
+            <h2>Pairing with <code>valk-sql</code> &amp; Raw <code>sqlite3*</code> Handles</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/sql-database.valk" target="_blank" rel="noopener">src/sql-database.valk ↗</a>
+          </div>
+          <p>
+            Wrap any connection with <code>sqlite.database(con)</code> to expose it as a <code>sql.Db</code>
+            from <a href="https://github.com/0xlorenz/valk-sql" target="_blank" rel="noopener">valk-sql</a>—giving
+            you portable query builders, migrations, and struct scanning while keeping the underlying
+            <code>sqlite.Connection</code> available for SQLite-specific features. Result sets implement
+            <code>sql.ColumnarRows</code> via <code>sqlite.as_columnar(rows)</code> for zero-map
+            <code>sql.RowScanner[T]</code> decoding.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>valk_sql_adapter.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use sql
+use sqlite
+
+let con = sqlite.open_wal("app.db") ! panic("%{E.message}")
+let db = sqlite.database(con)
+
+db.exec("INSERT INTO users (name, age) VALUES (:name, :age)", .{
+    "name" =&gt; "Ada"
+    "age" =&gt; 36
+}) ! panic("%{E.message}")
+
+let rows = db.all("SELECT * FROM users WHERE age &gt; :age", .{ "age" =&gt; 18 }) ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <h3>Raw <code>sqlite3*</code> &amp; <code>sqlite3_stmt*</code> Escape Hatch</h3>
+          <p>
+            If you need a SQLite C API function that is not wrapped directly, <code>db.handle()</code> and
+            <code>stmt.handle()</code> return the raw <code>sqlite3*</code> and <code>sqlite3_stmt*</code>
+            pointers. These pointers are unsafe: they become invalid once closed, and stepping or resetting a
+            statement behind the wrapper's back will desynchronize internal state.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>raw_c_handle.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">extern fn sqlite3_db_filename(db: ptr, name: cstring) ?cstring;
+
+@unsafe
+let file = sqlite3_db_filename(db.handle(), "main".data_cstring)</code></pre>
+          </div>
+        </section>
+
+        <!-- 7. ERROR CODES & SAFETY LIMITS -->
+        <section id="errors-limits" class="doc-section">
+          <div class="section-heading">
+            <h2>Error Codes &amp; Safety Limits</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/error.valk" target="_blank" rel="noopener">src/error.valk ↗</a>
+          </div>
+          <p>
+            Every fallible call throws <code>sqlite.Error</code>, a tagged union carrying
+            <code>(message, result_code, sql)</code> with <code>E.message</code>, <code>E.result_code</code>
+            (SQLite's extended result code), <code>E.sql</code>, and <code>E.to_string()</code>.
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Variant</th>
+                  <th>When It Is Thrown</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><code>.open</code></td><td>The database file could not be opened or created</td></tr>
+                <tr><td><code>.syntax</code></td><td>SQL could not be prepared (syntax error, unknown table or column)</td></tr>
+                <tr><td><code>.constraint</code></td><td><code>UNIQUE</code>, <code>NOT NULL</code>, <code>CHECK</code>, foreign key, or commit hook violation</td></tr>
+                <tr><td><code>.busy</code></td><td>Another connection held the lock past <code>busy_timeout_ms</code> (or deferred upgrade deadlock)</td></tr>
+                <tr><td><code>.readonly</code></td><td>Write attempted on a read-only database or BLOB handle</td></tr>
+                <tr><td><code>.corrupt</code></td><td>File is not a valid SQLite database or is damaged</td></tr>
+                <tr><td><code>.interrupted</code></td><td>Query cancelled via <code>InterruptHandle.interrupt()</code> or <code>progress_handler()</code></td></tr>
+                <tr><td><code>.error</code></td><td>Any other error returned by SQLite</td></tr>
+                <tr><td><code>.closed</code></td><td>Operation attempted on a closed connection, statement, or BLOB</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>errors_and_limits.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">db.run("INSERT INTO users (email) VALUES (:email)", .{ "email" =&gt; email }) ! {
+    if E is .constraint : return "that email is already taken"
+    throw E
+}
+
+// Runtime DoS limits (sqlite3_limit):
+// length, sql_length, column, expr_depth, compound_select, vdbe_op,
+// function_arg, attached, like_pattern_length, variable_number,
+// trigger_depth, worker_threads
+let prev = db.set_limit(sqlite.Limit.variable_number, 500) ! panic("%{E.message}")
+let cur = db.get_limit(sqlite.Limit.variable_number) ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <div class="page-pager">
+            <a href="guide.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Core Guide</span>
+            </a>
+            <a href="https://github.com/0xlorenz/valk-sqlite/blob/main/docs/api.md" class="pager-link next" target="_blank" rel="noopener">
+              <span class="pager-dir">Reference ↗</span>
+              <span class="pager-title">API Reference</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

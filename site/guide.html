@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Core Guide — valk-sqlite</title>
+  <meta name="description" content="Core guide for valk-sqlite: opening databases, values and placeholders, prepared statements, transactions and savepoints, threading and cancellation, WAL checkpoints, and benchmarks." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">DB</span>
+          <span>valk-sqlite</span>
+          <span class="brand-ver">v0.7</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview &amp; Setup</a>
+        <a href="guide.html" class="active">Core Guide</a>
+        <a href="advanced.html">Advanced SQLite</a>
+        <a href="https://github.com/0xlorenz/valk-sqlite/blob/main/docs/api.md" class="hide-xs" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-sqlite" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Overview &amp; Setup</div>
+        <a href="index.html#overview">Overview</a>
+        <a href="index.html#install">Prerequisites &amp; Install</a>
+        <a href="index.html#quick-start">Quick Start</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Core Guide</div>
+        <a href="#opening" class="active">Opening Databases</a>
+        <a href="#values">Values &amp; Placeholders</a>
+        <a href="#statements">Statements &amp; Rows</a>
+        <a href="#transactions">Transactions &amp; Savepoints</a>
+        <a href="#concurrency">Threads &amp; Cancellation</a>
+        <a href="#wal-performance">WAL &amp; Performance</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Advanced SQLite</div>
+        <a href="advanced.html#functions">Functions &amp; Collations</a>
+        <a href="advanced.html#backups">Backups &amp; Serialization</a>
+        <a href="advanced.html#blobs">Incremental BLOB I/O</a>
+        <a href="advanced.html#hooks-extensions">Hooks &amp; Extensions</a>
+        <a href="advanced.html#zero-copy">Zero-Copy Fast Paths</a>
+        <a href="advanced.html#valk-sql">valk-sql &amp; Raw Handles</a>
+        <a href="advanced.html#errors-limits">Errors &amp; Safety Limits</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">API Reference</div>
+        <a href="https://github.com/0xlorenz/valk-sqlite/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-sqlite" target="_blank" rel="noopener">GitHub Repository ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">CORE GUIDE</div>
+          <h1>Working with Embedded SQLite</h1>
+          <p>
+            Day-to-day database operations in <code>valk-sqlite</code>: opening files and URIs, binding
+            dynamic SQLite values, streaming prepared statements, composing transactions and savepoints,
+            handling threads and cancellation, and tuning WAL performance.
+          </p>
+        </div>
+
+        <!-- 1. OPENING DATABASES -->
+        <section id="opening" class="doc-section">
+          <div class="section-heading">
+            <h2>Opening Databases</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/connect.valk" target="_blank" rel="noopener">src/connect.valk ↗</a>
+          </div>
+          <p>
+            <code>sqlite.open()</code> opens or creates a database file with safe defaults: WAL journal mode,
+            foreign-key enforcement enabled, and a 5,000&nbsp;ms busy timeout. For production disk workloads,
+            <code>sqlite.open_wal()</code> applies a full WAL preset; for ephemeral databases and tests, use
+            <code>sqlite.open_memory()</code> (or pass <code>":memory:"</code>).
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>opening.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use sqlite
+
+// Default file database: WAL, foreign keys ON, 5000ms busy timeout
+let db = sqlite.open("app.db") ! panic("Cannot open: %{E.message}")
+defer db.close()
+
+// Explicit OpenOptions (read-only, custom journal, symlink guard)
+let reader = sqlite.open("app.db", .{
+    read_only: true                        // writes throw Error.readonly
+    create: false                          // fail if file does not exist
+    busy_timeout_ms: 5000                  // wait for locks before Error.busy
+    foreign_keys: true
+    nofollow: true                         // refuse symlinks (SQLITE_OPEN_NOFOLLOW)
+}) ! panic("%{E.message}")
+defer reader.close()
+
+// Production WAL preset (WAL + NORMAL + 64 MiB cache + MEMORY temp_store + 256 MiB mmap)
+let prod = sqlite.open_wal("prod.db") ! panic("%{E.message}")
+defer prod.close()
+
+// In-memory database (disappears when closed)
+let mem = sqlite.open_memory() ! panic("%{E.message}")
+defer mem.close()
+
+// SQLite URI filename (named shared in-memory database across connections)
+let shared = sqlite.open("file:cache_db?mode=memory&amp;cache=shared", .{
+    uri: true
+    shared_cache: true
+}) ! panic("%{E.message}")
+defer shared.close()</code></pre>
+          </div>
+
+          <p>
+            <code>OpenOptions</code> also supports <code>journal</code>, <code>synchronous</code>,
+            <code>memory</code>, <code>cache_size</code>, <code>temp_store</code>, <code>mmap_size</code>,
+            and <code>wal_autocheckpoint</code>. Journal and synchronous pragmas are automatically skipped
+            for in-memory databases (including <code>mode=memory</code> URIs) and read-only connections.
+          </p>
+
+          <h3>Runtime &amp; Schema Inspection</h3>
+          <div class="code-block">
+            <div class="code-header">
+              <span>inspection.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let path = db.db_filename()
+let recent = db.changes()
+let lifetime = db.total_changes()
+let meta = db.table_column_metadata("users", "id") ! panic("%{E.message}")
+
+// Linked libsqlite3 version &amp; compile-time features
+println("SQLite " + sqlite.version() + " FTS5=" + sqlite.has_fts5() + " JSON=" + sqlite.has_json())
+let has_rtree = sqlite.has_compile_option("ENABLE_RTREE")</code></pre>
+          </div>
+        </section>
+
+        <!-- 2. VALUES, TYPES & PLACEHOLDERS -->
+        <section id="values" class="doc-section">
+          <div class="section-heading">
+            <h2>Values, Types &amp; Placeholders</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/value.valk" target="_blank" rel="noopener">src/value.valk ↗</a>
+          </div>
+          <p>
+            Run multi-statement schema scripts with <code>db.exec()</code>. For queries and mutations, bind
+            values through SQLite placeholders rather than string concatenation. All SQLite placeholder forms
+            work: positional <code>?</code>, numbered <code>?NNN</code>, and named <code>:name</code>,
+            <code>@name</code>, and <code>$name</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>placeholders.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Named parameters via map literal (:name, @name, $name all accepted)
+db.run("UPDATE users SET name = :name, role = @role WHERE id = $id", .{
+    "name" =&gt; "Ada"
+    "role" =&gt; "admin"
+    "id" =&gt; 1
+}) ! panic("%{E.message}")
+
+// Pre-binding values before the next query on the connection
+db.bind("tenant", tenant_id)   // named parameter
+db.bindv("first ?")            // fills the next positional '?'
+
+// Numbered positional parameters (?1, ?2) on a prepared statement
+let stmt = db.prepare("SELECT ?1, ?2, ?1") ! panic("%{E.message}")
+defer stmt.close()
+stmt.bind(1, "reused")
+stmt.bind(2, 42)
+
+// Dynamic IN (...) lists with sqlite.placeholders(n)
+let ids = Array[int]{ 1, 2, 3 }
+each ids as id { db.bindv(id) }
+let rows = db.select("SELECT * FROM users WHERE id IN (" + sqlite.placeholders(ids.length) + ")") ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <p>
+            Unused keys in a parameter map are ignored, making shared parameter maps convenient. Integers,
+            floats, booleans, strings, <code>json.Value</code>, and their nullable counterparts convert
+            automatically on bind. Because both UTF-8 text and binary payloads are <code>String</code> in Valk,
+            wrap binary data explicitly with <code>Value.of_blob()</code> or <code>Value.of_blob_bytes()</code>.
+            Embedded NUL bytes are preserved in both text and blobs.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>values.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Bind binary data explicitly as BLOB
+db.run("INSERT INTO files (name, data) VALUES (:name, :data)", .{
+    "name" =&gt; "logo.png"
+    "data" =&gt; sqlite.Value.of_blob(bytes)
+}) ! panic("%{E.message}")
+
+// Inspecting and converting sqlite.Value (Value.type reports SQLite's storage class)
+value.is_null()             // true for SQL NULL
+value.is_blob()             // true for BLOB
+value.to_string()           // raw bytes; numbers formatted, NULL becomes ""
+value.to_string_or_null()   // null for SQL NULL (distinguishes NULL from "")
+value.as_bytes()            // zero-copy &amp;[u8] view for text and blobs
+value.to_int()              // parses text, truncates floats (also to_int_or_null)
+value.to_uint()             // negative values clamp to 0 (also to_uint_or_null)
+value.to_float()            // also to_float_or_null
+value.to_bool()             // non-zero or true/yes/on/t (also to_bool_or_null)
+value.to_json()             // parses text as json.Value</code></pre>
+          </div>
+        </section>
+
+        <!-- 3. PREPARED STATEMENTS & ROW ITERATION -->
+        <section id="statements" class="doc-section">
+          <div class="section-heading">
+            <h2>Prepared Statements &amp; Row Iteration</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/statement.valk" target="_blank" rel="noopener">src/statement.valk ↗</a>
+          </div>
+          <p>
+            Every connection maintains an automatic <strong>64-entry LRU prepared-statement cache</strong>, so
+            repeated one-shot calls skip SQL parsing automatically. Pick the query API that fits the hotness
+            of your path:
+          </p>
+          <ul class="simple-list">
+            <li><strong>One-shot helpers:</strong> <code>run()</code> returns affected rows, <code>select()</code> materializes <code>Array[Map[Value]]</code>, <code>one()</code> returns the first row or <code>null</code>, and <code>value()</code> returns the first column of the first row.</li>
+            <li><strong>Streaming row iteration:</strong> <code>each_row()</code> calls a <code>local fn</code> per row and releases the statement automatically; <code>query()</code> + <code>next_row()</code> with <code>col_*</code> getters gives explicit cursor control with zero map allocation.</li>
+            <li><strong>Reusable <code>Statement</code>:</strong> <code>db.prepare(sql)</code> compiles once and executes in tight loops with positional bindings—skipping even statement-cache lookups.</li>
+          </ul>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>statements.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// 1. Streaming callback with automatic cleanup
+db.each_row("SELECT id, name FROM users ORDER BY id", fn(row: sqlite.Connection) bool !sqlite.Error {
+    println(row.col_int(0) + ": " + row.col_string(1))
+    return true // return false to stop early
+}) ! panic("%{E.message}")
+
+// 2. Manual cursor reading by 0-based column index
+db.query("SELECT id, name, email FROM users ORDER BY id") ! panic("%{E.message}")
+while db.next_row() ! panic("%{E.message}") {
+    let id = db.col_int(0)
+    let name = db.col_string(1)              // copies into a new String
+    let email = db.col_string_or_null(2)     // null for SQL NULL
+    let view = db.col_view(1)                // zero-copy &amp;[u8]; valid until next_row()
+}
+
+// 3. Explicit prepared statement for repeated writes or lookups
+let insert = db.prepare("INSERT INTO users (name, age) VALUES (:name, :age)") ! panic("%{E.message}")
+defer insert.close()
+each people as person {
+    insert.run(.{ "name" =&gt; person.name, "age" =&gt; person.age }) ! panic("%{E.message}")
+}
+
+// 4. Positional binding (1-based) + statement introspection
+let find = db.prepare("SELECT id, name FROM users WHERE age &gt; ? AND city = ?") ! panic("%{E.message}")
+defer find.close()
+find.bind(1, 18)
+find.bind_text_bytes(2, city_bytes)
+let n_params = find.parameter_count()
+let n_cols = find.column_count()
+let ro = find.is_read_only()
+let expanded = find.expanded_sql()
+find.query() ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Releasing read locks early:</strong> Reading a query to completion releases its statement
+            automatically. If you break out of a <code>query()</code> loop early, call <code>db.finish()</code>
+            (or <code>stmt.reset()</code> on an explicit statement) immediately—an active read cursor holds
+            a WAL read mark and prevents checkpoints from recycling the WAL file.
+          </div>
+        </section>
+
+        <!-- 4. TRANSACTIONS, SAVEPOINTS & BUSY TIMEOUTS -->
+        <section id="transactions" class="doc-section">
+          <div class="section-heading">
+            <h2>Transactions, Savepoints &amp; Busy Timeouts</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/transaction.valk" target="_blank" rel="noopener">src/transaction.valk ↗</a>
+          </div>
+          <p>
+            Outside an explicit transaction, SQLite wraps every single statement in its own transaction and
+            flushes to disk each time. Grouping writes in a transaction gives atomicity and orders-of-magnitude
+            higher throughput. <code>db.transaction()</code> commits on normal return and rolls back automatically
+            on any thrown error.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>transactions.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// immediate: true acquires the write lock up front so busy_timeout_ms can serialize writers
+db.transaction(fn() !sqlite.Error {
+    db.run("UPDATE accounts SET balance = balance - 10 WHERE id = 1") !&gt;
+    db.run("UPDATE accounts SET balance = balance + 10 WHERE id = 2") !&gt;
+}, true) ! panic("%{E.message}")
+
+// Composable transactions: automatically uses a savepoint if already inside a transaction
+db.with_transaction(fn() !sqlite.Error {
+    db.run("INSERT INTO orders (total) VALUES (:t)", .{ "t" =&gt; 4200 }) !&gt;
+
+    // Nested call transparently becomes a savepoint
+    db.with_transaction(fn() !sqlite.Error {
+        db.run("INSERT INTO audit_log (msg) VALUES ('order created')") !&gt;
+    }) !&gt;
+}, sqlite.TransactionMode.immediate) ! panic("%{E.message}")
+
+// Explicit named savepoints
+db.with_savepoint("attempt_bonus", fn() !sqlite.Error {
+    db.run("UPDATE users SET credits = credits + 50 WHERE id = :id", .{ "id" =&gt; 1 }) !&gt;
+}) ! panic("%{E.message}")</code></pre>
+          </div>
+
+          <p>
+            <strong>Why <code>immediate</code> matters:</strong> If two deferred transactions both read first
+            and later attempt to write, SQLite cannot upgrade the second one without deadlocking and immediately
+            returns <code>Error.busy</code> <em>without waiting for <code>busy_timeout_ms</code></em>. Starting
+            read-then-write transactions with <code>immediate: true</code> (or <code>TransactionMode.immediate</code>)
+            lets SQLite wait up to <code>busy_timeout_ms</code> (adjustable anytime via <code>db.set_busy_timeout(ms)</code>)
+            and serialize writers cleanly.
+          </p>
+          <p>
+            Lower-level controls—<code>begin()</code>, <code>begin_with()</code>, <code>commit()</code>,
+            <code>rollback()</code>, <code>txn_state()</code>, <code>savepoint()</code>,
+            <code>rollback_to()</code>, and <code>release()</code>—are also available when closures do not fit.
+          </p>
+        </section>
+
+        <!-- 5. THREADS, COROUTINES, CANCELLATION & LIMITS -->
+        <section id="concurrency" class="doc-section">
+          <div class="section-heading">
+            <h2>Threads, Coroutines, Cancellation &amp; Limits</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/controls.valk" target="_blank" rel="noopener">src/controls.valk ↗</a>
+          </div>
+          <p>
+            Because SQLite executes synchronously in-process on the calling OS thread, a query blocks that thread
+            (and any coroutines scheduled on it) until it completes. A <code>Connection</code> belongs to one
+            thread—give each worker thread its own connection and rely on WAL mode + <code>busy_timeout_ms</code>
+            to coordinate concurrent readers and serialized writers on the same database file:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>thread_local_connection.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// One connection initialized lazily per OS thread
+global db: sqlite.Connection (sqlite.open_wal("app.db") !! )</code></pre>
+          </div>
+
+          <h3>Cross-Thread Cancellation, Deadlines &amp; Resource Limits</h3>
+          <p>
+            Use an atomic <code>InterruptHandle</code> to cancel an in-flight query safely from another thread
+            (synchronized with <code>db.close()</code> so there is no use-after-free). For same-thread query
+            budgets, install a <code>progress_handler()</code> callback checked every <em>N</em> SQLite VM
+            instructions, and bound untrusted SQL with <code>set_limit()</code>:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>cancellation_and_limits.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// 1. Cross-thread cancellation (safe even if db.close() races with interrupt())
+let cancel: atomic sqlite.InterruptHandle = db.interrupt_handle()
+// On another thread:
+cancel.interrupt()   // in-flight query throws sqlite.Error.interrupted
+
+// 2. Same-thread deadline via progress_handler (invoked every ~1000 VM steps)
+let deadline = time.mono_ms() + 100
+db.progress_handler(1000, fn() bool {
+    return time.mono_ms() &gt;= deadline
+}) ! panic("%{E.message}")
+
+// 3. Bound SQLite memory &amp; parser complexity (see Advanced SQLite for full Limit list)
+db.set_limit(sqlite.Limit.sql_length, 65536) ! panic("%{E.message}")
+db.set_limit(sqlite.Limit.expr_depth, 100) ! panic("%{E.message}")</code></pre>
+          </div>
+        </section>
+
+        <!-- 6. WAL MODE, CHECKPOINTS & PERFORMANCE TUNING -->
+        <section id="wal-performance" class="doc-section">
+          <div class="section-heading">
+            <h2>WAL Mode, Checkpoints &amp; Performance Tuning</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sqlite/blob/main/src/wal.valk" target="_blank" rel="noopener">src/wal.valk ↗</a>
+          </div>
+          <p>
+            Start disk-backed services with <code>sqlite.open_wal()</code> or apply pragmas to an open connection
+            via <code>configure_pragmas()</code>. Tune the built-in prepared statement cache with
+            <code>db.statement_cache_size</code> (default <code>64</code>; <code>0</code> disables caching),
+            check cache hits via <code>db.statements_prepared</code>, and call <code>db.release_memory()</code>
+            or <code>db.clear_statement_cache()</code> when shedding idle memory.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>pragmas.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">db.configure_pragmas(.{
+    journal: sqlite.Journal.wal
+    synchronous: sqlite.Synchronous.normal
+    temp_store: sqlite.TempStore.memory
+    cache_size: -64000          // ~64 MiB page cache (negative = KiB)
+    mmap_size: 268435456        // 256 MiB memory-mapped I/O
+    busy_timeout_ms: 5000
+    wal_autocheckpoint: 1000
+}) ! panic("%{E.message}")
+
+// Individual pragmas &amp; memory management
+db.set_pragma("analysis_limit", "400") ! panic("%{E.message}")
+let mode = db.get_pragma("journal_mode") ! panic("%{E.message}")
+db.release_memory()</code></pre>
+          </div>
+
+          <h3>Off-Thread WAL Checkpoints</h3>
+          <p>
+            By default SQLite checkpoints the <code>-wal</code> file inline during whichever commit crosses
+            1,000 pages, introducing tail-latency spikes on writers. For steady write latency, disable
+            auto-checkpointing on the writer, signal a background thread from <code>wal_hook()</code>, and
+            run <code>checkpoint()</code> on a dedicated connection:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>wal_checkpoint.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Writer connection: disable inline checkpoints, notify worker when WAL grows
+let db = sqlite.open("app.db", .{ wal_autocheckpoint: 0 }) ! panic("%{E.message}")
+db.wal_hook(fn(pages: uint) {
+    if pages &gt; 4000 : checkpoint_needed.send(true) // e.g. sync.Channel
+}) ! panic("%{E.message}")
+
+// Dedicated checkpoint thread with its own connection
+let result = checkpointer.checkpoint(sqlite.Checkpoint.passive) ! panic("%{E.message}")
+println("wal=" + result.wal_pages + " copied=" + result.checkpointed_pages + " busy=" + result.busy)</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Checkpoint modes:</strong> <code>passive</code> (default, never blocks), <code>full</code>,
+            <code>restart</code>, and <code>truncate</code> (also empties the <code>-wal</code> file), with an
+            optional <code>db_name</code> for attached schemas. Installing a <code>wal_hook</code> disables
+            auto-checkpointing; restore it with <code>set_wal_autocheckpoint(pages)</code>.
+          </div>
+
+          <h3>Benchmarks (In-Memory, <code>bench/</code>)</h3>
+          <p>50,000 runs comparing cached one-shot connection helpers against an explicit prepared <code>Statement</code>:</p>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Operation (50,000 runs)</th>
+                  <th><code>db.run</code> / <code>db.value</code></th>
+                  <th>Prepared <code>Statement</code></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Insert one row</td>
+                  <td>23 ms</td>
+                  <td>13 ms</td>
+                </tr>
+                <tr>
+                  <td>Select one row by id</td>
+                  <td>22 ms</td>
+                  <td>15 ms</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <p>Row-reading allocation &amp; latency comparison (<code>bench/</code> with argument <code>rows</code>):</p>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Benchmark</th>
+                  <th>Map (<code>select</code> / <code>fetch_row</code>)</th>
+                  <th><code>next_row</code> + <code>col_string</code></th>
+                  <th><code>next_row</code> + <code>col_view</code></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>100,000 single-row selects (3 cols, positional)</td>
+                  <td>1,620 ns/row, 1,067 B</td>
+                  <td>690 ns/row, 31 B</td>
+                  <td><strong>620 ns/row, 0 B</strong></td>
+                </tr>
+                <tr>
+                  <td>50-row select of 10 cols, all cols read</td>
+                  <td>1,630–2,440 ns/row, 696–1,153 B</td>
+                  <td>370 ns/row, 132 B</td>
+                  <td><strong>310 ns/row, 0 B</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="page-pager">
+            <a href="index.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Overview &amp; Setup</span>
+            </a>
+            <a href="advanced.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Advanced SQLite</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

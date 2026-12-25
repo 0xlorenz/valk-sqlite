@@ -1,12 +1,18 @@
 # valk-sqlite
 
-Embedded SQLite for [Valk](https://valk-lang.dev) — zero-config single-file databases with prepared statements, transactions, backups, and high-performance streaming.
+Embedded SQLite for [Valk](https://valk-lang.dev) — one database file, no server, with WAL concurrency, prepared statements, backups, and full C-level performance.
 
-**[Documentation](https://0xlorenz.github.io/valk-sqlite/) · [Step-by-Step Guide](https://0xlorenz.github.io/valk-sqlite/tutorial.html) · [Recipes & Reference](https://0xlorenz.github.io/valk-sqlite/gallery.html) · [API Reference](docs/api.md)**
+**[Documentation](https://0xlorenz.github.io/valk-sqlite/) · [Core Guide](https://0xlorenz.github.io/valk-sqlite/guide.html) · [Advanced SQLite](https://0xlorenz.github.io/valk-sqlite/advanced.html) · [API Reference](docs/api.md)**
 
-## Install
+## Install & Requirements
 
-Requires Valk 0.12.0 or newer and SQLite 3.24+ on the system (`libsqlite3-dev` on Debian/Ubuntu, `sqlite-devel` on Fedora/RHEL, `sqlite` on Arch, preinstalled with Xcode CLT on macOS; see [Windows & cross-compile setup](https://0xlorenz.github.io/valk-sqlite/)).
+Requires Valk `0.12.0`+ and system `libsqlite3` (`3.24`+):
+
+- **Debian / Ubuntu:** `apt install libsqlite3-dev`
+- **Fedora / RHEL:** `dnf install sqlite-devel`
+- **Arch:** `pacman -S sqlite`
+- **macOS:** included with Xcode Command Line Tools
+- **Windows / cross-compile:** see [Prerequisites & Windows setup](https://0xlorenz.github.io/valk-sqlite/#install)
 
 ```sh
 vman install github.com/0xlorenz/valk-sqlite
@@ -18,61 +24,40 @@ vman install github.com/0xlorenz/valk-sqlite
 use sqlite
 
 fn main() {
-    let db = sqlite.open("app.db") ! panic("Cannot open: %{E.message}")
+    // Opens a single-file database with WAL mode, foreign keys, and 5s busy timeout
+    let db = sqlite.open_wal("app.db") ! panic("Cannot open: %{E.message}")
     defer db.close()
 
-    db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)") ! panic("%{E.message}")
+    db.exec("
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            age INTEGER NOT NULL
+        )
+    ") ! panic("%{E.message}")
 
-    // Write with bound parameters (never pasted into SQL)
+    // Parameterized write (values are bound, never interpolated into SQL)
     db.run("INSERT INTO users (name, age) VALUES (:name, :age)", .{
         "name" => "Ada"
         "age" => 36
     }) ! panic("%{E.message}")
 
-    // Read rows
-    let users = db.select("SELECT * FROM users WHERE age > :age", .{ "age" => 18 }) ! panic("%{E.message}")
-    each users as user {
-        println((user["name"] ?? sqlite.Value.null()).to_string())
-    }
-
-    // Read a single scalar value
-    let count = (db.value("SELECT count(*) FROM users") ! panic("%{E.message}")).to_int()
-    println("total users: " + count)
+    // Typed streaming query (no per-row map allocation)
+    db.each_row("SELECT id, name, age FROM users WHERE age >= :min", fn(row: sqlite.Connection) bool !sqlite.Error {
+        println("#" + row.col_int(0) + " " + row.col_string(1) + " (" + row.col_int(2) + ")")
+        return true
+    }, .{ "min" => 18 }) ! panic("%{E.message}")
 }
 ```
 
-New to `valk-sqlite`? Follow the **[Step-by-Step Guide](https://0xlorenz.github.io/valk-sqlite/tutorial.html)**.
+## Key capabilities
 
-## Highlights
+- **Transactions, Savepoints & WAL Concurrency** — WAL mode, enforced foreign keys, and a 5s busy timeout enabled by default; `open_wal()` production pragmas, `transaction()` with `immediate` locking, composable savepoints via `with_transaction()`, and off-thread checkpoints via `wal_hook()` + `checkpoint()`.
+- **Prepared Statements & Zero-Copy Fast Paths** — Automatic 64-entry LRU statement cache for `run()` / `select()` / `one()` / `value()`, reusable `Statement`s with positional `bind_text_bytes()` / `bind_blob_bytes()`, and `each_row()` / `next_row()` + `col_view()` for 0 B/row reads ([benchmarks](https://0xlorenz.github.io/valk-sqlite/guide.html#wal-performance)).
+- **Custom SQL Functions, Backups & Incremental BLOB I/O** — Register Valk scalar functions, `Aggregate`s, sliding `WindowAggregate`s, and zero-copy `create_collation_bytes()`; run chunked online `backup_to()` / `backup_from()`, `vacuum_into()`, in-memory `serialize()` / `deserialize()`, and streaming `open_blob()` I/O.
+- **Safety, Observability & Ecosystem Interop** — Thread-safe `InterruptHandle` query cancellation, `progress_handler()` deadlines, runtime `Limit` bounds, compile-time `set_authorizer()`, `trace()` / `profile()`, commit/update/rollback hooks, loadable extensions, drop-in [valk-sql](https://github.com/0xlorenz/valk-sql) adapter (`sqlite.database(con)` with `ColumnarRows`), and raw `sqlite3*` / `sqlite3_stmt*` handles.
 
-- **Prepared statements & zero-copy streaming** — Automatic 64-entry LRU statement cache, reusable `Statement`s, and `each_row()` / `next_row()` with `col_view()` for 0 B/row reads.
-- **Safe defaults & nested transactions** — WAL mode, enforced foreign keys, and 5s busy timeout out of the box; `open_wal()` production preset, `transaction()`, and composable savepoints via `with_transaction()`.
-- **Custom SQL written in Valk** — Register scalar functions, `Aggregate`s, sliding `WindowAggregate`s, zero-copy `create_collation_bytes()`, and native SQLite extensions.
-- **Online backups, snapshots & BLOB streaming** — Chunked `backup_to()` / `backup_from()` with progress callbacks, `vacuum_into()`, `serialize()` / `deserialize()`, and incremental `open_blob()` I/O.
-- **Production safety & observability** — Thread-safe `InterruptHandle` cancellation, `progress_handler()` deadlines, runtime DoS `Limit`s, compile-time `set_authorizer()`, `trace()`, `profile()`, and commit/update/rollback/WAL hooks.
-- **Ecosystem interop** — Drop-in [valk-sql](https://github.com/0xlorenz/valk-sql) adapter (`sqlite.database(con)`) with zero-map `ColumnarRows`, plus raw `sqlite3*` / `sqlite3_stmt*` handles.
-
-<details>
-<summary><strong>Ergonomic vs. zero-copy APIs</strong></summary>
-
-`valk-sqlite` offers both ergonomic map-based helpers and allocation-free streaming APIs (see [benchmarks](https://0xlorenz.github.io/valk-sqlite/gallery.html#zero-copy)):
-
-| Task | Ergonomic API | Zero-Copy / Fast-Path API |
-| :--- | :--- | :--- |
-| Reading rows | `db.select()`, `db.one()`, `db.fetch_row(map)` | `db.each_row(...)`, `db.next_row()` + `col_int()` / `col_view()` / `col_bytes_into()` |
-| Repeated queries | `db.run(sql, map)` (cached) | `db.prepare(sql)` + positional `stmt.bind_int()` / `bind_text_bytes()` / `bind_blob_bytes()` |
-| Large BLOBs | `Value.of_blob(str)` | `stmt.bind_zeroblob()` + `db.open_blob()` (`read_into()`, `write_at()`) |
-| Collations | `db.create_collation(name, fn)` | `db.create_collation_bytes(name, fn(a: local &[u8], b: local &[u8]) int)` |
-| Snapshots | `db.serialize()` | `db.serialize_into(byte_buffer)` |
-| `valk-sql` rows | `db.all()` (`Map[Value]`) | `sqlite.as_columnar(rows)` (`sql.ColumnarRows`) |
-
-</details>
-
-## Run the included example
-
-```sh
-make example
-```
+> Commercial encryption (SEE / SQLCipher) and the SQLite session/changeset extension are not bound.
 
 ## Development
 
@@ -84,8 +69,6 @@ make example     # Build and run the included example
 make docs        # Regenerate docs/api.md and docs/api-full.md
 make site-serve  # Preview docs locally at http://localhost:8000
 ```
-
-> Database encryption (SEE / SQLCipher) and the session/changeset extension are not bound.
 
 ## License
 
