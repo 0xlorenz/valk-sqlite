@@ -13,5 +13,7 @@ example:
 docs:
 	$(vc) doc . -o docs/api.md --markdown --no-private
 	$(vc) doc . -o docs/api-full.md --markdown --no-private --full
+site-serve:
+	python3 -m http.server 8000 -d site
 
-.PHONY: deps test test-basics lint example docs
+.PHONY: deps test test-basics lint example docs site-serve

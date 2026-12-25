@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>valk-sqlite — Documentation &amp; Guide</title>
+  <meta name="description" content="Embedded SQLite client for Valk with prepared statements, transactions, WAL tuning, online backups, streaming BLOB I/O, and zero-copy row reading." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">DB</span>
+          <span>valk-sqlite</span>
+          <span class="brand-ver">v0.7</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html" class="active">Overview</a>
+        <a href="tutorial.html">Guide</a>
+        <a href="gallery.html">Recipes</a>
+        <a href="https://github.com/0xlorenz/valk-sqlite" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a href="index.html" class="active">Overview &amp; Install</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Step-by-Step Guide</div>
+        <a href="tutorial.html#setup"><span class="step-n">0</span> Setup &amp; Opening</a>
+        <a href="tutorial.html#values"><span class="step-n">1</span> Tables &amp; Values</a>
+        <a href="tutorial.html#statements"><span class="step-n">2</span> Statements &amp; Queries</a>
+        <a href="tutorial.html#transactions"><span class="step-n">3</span> Transactions</a>
+        <a href="tutorial.html#concurrency"><span class="step-n">4</span> Concurrency &amp; Limits</a>
+        <a href="tutorial.html#performance"><span class="step-n">5</span> WAL &amp; Performance</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Recipes &amp; Reference</div>
+        <a href="gallery.html#opening">Opening Modes &amp; URIs</a>
+        <a href="gallery.html#functions">Functions &amp; Collations</a>
+        <a href="gallery.html#backups">Backups &amp; Serialize</a>
+        <a href="gallery.html#blobs">Streaming BLOB I/O</a>
+        <a href="gallery.html#hooks-extensions">Hooks, Trace &amp; Extensions</a>
+        <a href="gallery.html#wal-checkpoints">WAL Checkpoints</a>
+        <a href="gallery.html#zero-copy">Zero-Copy &amp; Fast Paths</a>
+        <a href="gallery.html#valk-sql">valk-sql &amp; Raw Handles</a>
+        <a href="gallery.html#errors-limits">Errors &amp; Limits</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Reference</div>
+        <a href="https://github.com/0xlorenz/valk-sqlite/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-sqlite" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">GETTING STARTED</div>
+          <h1>valk-sqlite</h1>
+          <p>
+            Embedded SQLite for Valk — zero-config single-file databases running inside your program
+            with prepared statements, WAL defaults, nested transactions, online backups, custom Valk
+            SQL functions, and zero-copy streaming reads.
+          </p>
+          <div class="btn-row">
+            <a href="tutorial.html" class="btn btn-primary">Start the Step-by-Step Guide &rarr;</a>
+            <a href="gallery.html" class="btn btn-secondary">Browse Recipes &amp; Reference</a>
+          </div>
+        </div>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>1. Install &amp; Requirements</h2>
+          </div>
+          <p>
+            Requires Valk <code>0.12.0</code> or newer and SQLite <code>3.24</code> or newer on the system.
+            Add the package to your project with <code>vman</code>:
+          </p>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>vman install github.com/0xlorenz/valk-sqlite</span>
+            <button type="button" class="copy-btn" data-copy="vman install github.com/0xlorenz/valk-sqlite">Copy</button>
+          </div>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>System</th>
+                  <th>SQLite Library Setup</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Debian, Ubuntu</td>
+                  <td><code>apt install libsqlite3-dev</code></td>
+                </tr>
+                <tr>
+                  <td>Fedora, RHEL</td>
+                  <td><code>dnf install sqlite-devel</code></td>
+                </tr>
+                <tr>
+                  <td>Arch</td>
+                  <td><code>pacman -S sqlite</code></td>
+                </tr>
+                <tr>
+                  <td>macOS</td>
+                  <td>Already included with Xcode Command Line Tools</td>
+                </tr>
+                <tr>
+                  <td>Windows</td>
+                  <td><code>sqlite3.dll</code> next to your binary and <code>sqlite3.lib</code> to link against</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Windows &amp; Cross-Compilation</h3>
+          <p>
+            On Windows, SQLite distributes a DLL without an import library. Generate <code>sqlite3.lib</code>
+            from the <code>.def</code> file included in the official download and pass its directory with <code>-L</code>:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Windows import library (shell)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>curl -O https://www.sqlite.org/2025/sqlite-dll-win-x64-3500400.zip
+unzip sqlite-dll-win-x64-3500400.zip            # sqlite3.dll and sqlite3.def
+(echo "LIBRARY sqlite3.dll"; cat sqlite3.def) &gt; sqlite3-named.def
+llvm-dlltool -m i386:x86-64 -d sqlite3-named.def -l sqlite3.lib
+
+valk build ./src --target win-x64 -L .          # finds sqlite3.lib here</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Cross-compiling:</strong> Place <code>sqlite3.dll</code> next to the Windows executable at runtime.
+            When cross-compiling for macOS from another OS, supply <code>libsqlite3.tbd</code> from the macOS SDK
+            via <code>-L</code>; native macOS builds need nothing extra.
+          </div>
+        </section>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>2. Read in Order</h2>
+          </div>
+          <p>Work through the guide from top to bottom, then keep the recipes and API reference handy:</p>
+
+          <div class="path-list">
+            <a href="tutorial.html" class="path-item">
+              <div>
+                <h3>Part 1 — Step-by-Step Guide</h3>
+                <p>Open databases, bind values safely, stream queries with prepared statements, compose transactions and savepoints, handle concurrency/cancellation, and tune WAL performance.</p>
+              </div>
+              <span class="path-arrow">&rarr;</span>
+            </a>
+
+            <a href="gallery.html" class="path-item">
+              <div>
+                <h3>Part 2 — Recipes &amp; Reference</h3>
+                <p>Filterable cookbook for URI open modes, Valk scalar/aggregate/window functions, collations, online backups, streaming BLOBs, hooks &amp; extensions, zero-copy fast paths, <code>valk-sql</code> interop, and error handling.</p>
+              </div>
+              <span class="path-arrow">&rarr;</span>
+            </a>
+
+            <a href="https://github.com/0xlorenz/valk-sqlite/blob/main/docs/api.md" class="path-item" target="_blank" rel="noopener">
+              <div>
+                <h3>Part 3 — Full API Reference</h3>
+                <p>Auto-generated signatures and documentation for every class, interface, enum, and function in <code>valk-sqlite</code>.</p>
+              </div>
+              <span class="path-arrow">↗</span>
+            </a>
+          </div>
+        </section>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>3. Quick Start</h2>
+          </div>
+          <p>
+            Open a database file (WAL mode, foreign keys, and a 5-second busy timeout are enabled by default),
+            create a table, bind parameters, and read results back:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>main.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use sqlite
+
+fn main() {
+    let db = sqlite.open("app.db") ! panic("Cannot open: %{E.message}")
+    defer db.close()
+
+    db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)") ! panic("%{E.message}")
+
+    // Write: values are bound as parameters, never pasted into SQL
+    db.run("INSERT INTO users (name, age) VALUES (:name, :age)", .{
+        "name" =&gt; "Ada"
+        "age" =&gt; 36
+    }) ! panic("%{E.message}")
+    println("wrote row " + db.last_insert_id)
+
+    // Read every matching row
+    let users = db.select("SELECT * FROM users WHERE age &gt; :age", .{ "age" =&gt; 18 }) ! panic("%{E.message}")
+    each users as user {
+        println((user["name"] ?? sqlite.Value.null()).to_string())
+    }
+
+    // Read a single scalar value
+    let count = (db.value("SELECT count(*) FROM users") ! panic("%{E.message}")).to_int()
+    println("total users: " + count)
+}</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Scope:</strong> Database encryption (SEE / SQLCipher) and the SQLite session/changeset extension are not bound.
+            Everything else — including raw <code>sqlite3*</code> / <code>sqlite3_stmt*</code> handles — is available out of the box.
+          </div>
+
+          <div class="page-pager">
+            <a href="tutorial.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Step-by-Step Guide</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>
