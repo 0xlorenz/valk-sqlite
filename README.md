@@ -20,7 +20,7 @@ vman install github.com/0xlorenz/valk-sqlite
 
 ## Quick start
 
-```rust
+```v
 use sqlite
 
 fn main() {
